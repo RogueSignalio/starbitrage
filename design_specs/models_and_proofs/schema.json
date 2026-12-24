@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "thing-schema-v1",
+  "title": "Game Thing Schema",
+  "description": "Canonical schema for describing any in-game thing — from raw ores to complex assemblies. The full collection of things forms the Recipe Book, which can be hashed for galactic consensus.",
+
+  "type": "object",
+  "required": ["id", "type", "name", "properties"],
+  "additionalProperties": false,
+
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Unique canonical identifier. Lowercase, hyphenated. Deterministic — same thing always gets same id.",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "type": {
+      "type": "string",
+      "description": "Classification of the thing.",
+      "enum": [
+        "ore",
+        "element",
+        "compound",
+        "alloy",
+        "material",
+        "part",
+        "component",
+        "assembly",
+        "consumable",
+        "fuel"
+      ]
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable display name."
+    },
+    "description": {
+      "type": "string",
+      "description": "Flavor text or functional description."
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Searchable categories: ['metal', 'radioactive', 'structural', 'conductive', etc.]"
+    },
+    "properties": {
+      "type": "object",
+      "description": "Intrinsic properties of this thing. Keys depend on type but all values must be JSON primitives or arrays of primitives (for deterministic hashing). All things MUST include size_msqu (volume in metric square units). Storage containers include capacity_msqu.",
+      "required": ["size_msqu"],
+      "properties": {
+        "size_msqu": {
+          "type": "number",
+          "description": "Volume this thing occupies, in metric square units (msqu). Used for cargo/storage calculations. Shape is abstracted — only volume matters.",
+          "minimum": 0
+        },
+        "capacity_msqu": {
+          "type": "number",
+          "description": "Storage/cargo capacity in msqu. Present on containers, cargo bays, warehouses, etc.",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "recipe": {
+      "description": "How to create this thing. Null/absent for base things (ores, naturally occurring). Present for anything that must be made.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["process", "components"],
+          "additionalProperties": false,
+          "properties": {
+            "process": {
+              "type": "array",
+              "description": "Ordered list of transformation steps. Single-step recipes have one entry; complex recipes chain multiple (e.g., ['smelting', 'quenching', 'tempering']).",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "refining",
+                  "smelting",
+                  "alloying",
+                  "synthesis",
+                  "machining",
+                  "casting",
+                  "printing",
+                  "assembly",
+                  "distillation",
+                  "enrichment",
+                  "polymerization",
+                  "quenching",
+                  "tempering",
+                  "annealing",
+                  "forging",
+                  "welding",
+                  "sintering"
+                ]
+              },
+              "minItems": 1
+            },
+            "components": {
+              "type": "array",
+              "description": "What goes in. Each component references another thing by id.",
+              "items": {
+                "type": "object",
+                "required": ["thing", "quantity"],
+                "additionalProperties": false,
+                "properties": {
+                  "thing": {
+                    "type": "string",
+                    "description": "id of the input thing."
+                  },
+                  "quantity": {
+                    "type": "number",
+                    "description": "Amount required (units depend on thing type — kg, units, liters, etc.)"
+                  },
+                  "unit": {
+                    "type": "string",
+                    "description": "Unit of measure. Optional, defaults to 'unit'.",
+                    "enum": ["unit", "kg", "g", "L", "mL", "mol"]
+                  }
+                }
+              }
+            },
+            "output_quantity": {
+              "type": "number",
+              "description": "How many of this thing one recipe execution produces. Default: 1.",
+              "default": 1
+            },
+            "parameters": {
+              "type": "object",
+              "description": "Process-specific parameters (temperature, purity target, pressure, etc.)",
+              "additionalProperties": true
+            },
+            "byproducts": {
+              "type": "array",
+              "description": "Other things produced as side effects.",
+              "items": {
+                "type": "object",
+                "required": ["thing", "quantity"],
+                "properties": {
+                  "thing": { "type": "string" },
+                  "quantity": { "type": "number" },
+                  "probability": {
+                    "type": "number",
+                    "description": "0-1 chance of this byproduct. Default: 1 (always).",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 1
+                  }
+                }
+              }
+            },
+            "facility": {
+              "type": "string",
+              "description": "What facility/equipment is required. References a thing id (e.g., 'arc-furnace', 'cnc-mill')."
+            },
+            "duration": {
+              "type": "number",
+              "description": "Base time in seconds to complete one recipe cycle."
+            },
+            "energy": {
+              "type": "number",
+              "description": "Energy cost in kJ per recipe cycle."
+            }
+          }
+        }
+      ]
+    }
+  }
+}

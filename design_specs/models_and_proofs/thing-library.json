@@ -1,0 +1,1677 @@
+{
+  "_meta": {
+    "version": "1.0.0",
+    "hash_algorithm": "sha256",
+    "description": "Recipe Book — canonical collection of all things. Hash the sorted 'things' array for galactic consensus."
+  },
+  "things": [
+    {
+      "id": "iron-ore",
+      "type": "ore",
+      "name": "Iron Ore",
+      "description": "Raw ferrous mineral deposit. Found in rocky and metallic asteroids, planetary crusts.",
+      "tags": [
+        "metal",
+        "ferrous",
+        "common",
+        "mineable"
+      ],
+      "properties": {
+        "base_element": "iron",
+        "density_kg_m3": 4500,
+        "hardness_mohs": 5.5,
+        "abundance": "common",
+        "yield_percent": 65,
+        "size_msqu": 2
+      },
+      "recipe": null
+    },
+    {
+      "id": "iron",
+      "type": "element",
+      "name": "Iron",
+      "description": "Refined ferrous metal. Foundation of steel alloys and structural materials.",
+      "tags": [
+        "metal",
+        "ferrous",
+        "structural",
+        "magnetic",
+        "conductive"
+      ],
+      "properties": {
+        "symbol": "Fe",
+        "atomic_number": 26,
+        "density_kg_m3": 7874,
+        "melting_point_K": 1811,
+        "tensile_strength_MPa": 540,
+        "electrical_conductivity": "moderate",
+        "magnetic": true,
+        "purity_percent": 99.5,
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "refining"
+        ],
+        "output_quantity": 1,
+        "parameters": {
+          "temperature_K": 1900,
+          "purity_target_percent": 99.5,
+          "atmosphere": "reducing"
+        },
+        "byproducts": [
+          {
+            "thing": "slag",
+            "quantity": 0.8,
+            "probability": 1
+          }
+        ],
+        "facility": "blast-furnace",
+        "duration": 120,
+        "energy": 5000,
+        "components": [
+          {
+            "thing": "iron-ore",
+            "quantity": 2,
+            "unit": "kg"
+          }
+        ]
+      }
+    },
+    {
+      "id": "carbon-ore",
+      "type": "ore",
+      "name": "Carbon Deposit",
+      "description": "Carbonaceous material found in organic-rich asteroids and planetary surfaces.",
+      "tags": [
+        "nonmetal",
+        "common",
+        "mineable",
+        "organic"
+      ],
+      "properties": {
+        "base_element": "carbon",
+        "density_kg_m3": 2200,
+        "abundance": "common",
+        "yield_percent": 80,
+        "size_msqu": 2
+      },
+      "recipe": null
+    },
+    {
+      "id": "carbon",
+      "type": "element",
+      "name": "Carbon",
+      "description": "Refined carbon. Essential for steel production and advanced composites.",
+      "tags": [
+        "nonmetal",
+        "organic",
+        "structural"
+      ],
+      "properties": {
+        "symbol": "C",
+        "atomic_number": 6,
+        "density_kg_m3": 2267,
+        "melting_point_K": 3823,
+        "purity_percent": 99.0,
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "refining"
+        ],
+        "output_quantity": 1,
+        "parameters": {
+          "temperature_K": 3000,
+          "purity_target_percent": 99.0
+        },
+        "facility": "refinery",
+        "duration": 60,
+        "energy": 2000,
+        "components": [
+          {
+            "thing": "carbon-ore",
+            "quantity": 1.5,
+            "unit": "kg"
+          }
+        ]
+      }
+    },
+    {
+      "id": "chromium-ore",
+      "type": "ore",
+      "name": "Chromite",
+      "description": "Primary ore of chromium. Found in ultramafic igneous formations.",
+      "tags": [
+        "metal",
+        "rare",
+        "mineable"
+      ],
+      "properties": {
+        "base_element": "chromium",
+        "density_kg_m3": 4600,
+        "abundance": "uncommon",
+        "yield_percent": 45,
+        "size_msqu": 2
+      },
+      "recipe": null
+    },
+    {
+      "id": "chromium",
+      "type": "element",
+      "name": "Chromium",
+      "description": "Hard, corrosion-resistant metal. Key component in stainless steel alloys.",
+      "tags": [
+        "metal",
+        "corrosion-resistant",
+        "hard"
+      ],
+      "properties": {
+        "symbol": "Cr",
+        "atomic_number": 24,
+        "density_kg_m3": 7190,
+        "melting_point_K": 2180,
+        "tensile_strength_MPa": 282,
+        "corrosion_resistance": "excellent",
+        "purity_percent": 99.0,
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "refining"
+        ],
+        "output_quantity": 1,
+        "parameters": {
+          "temperature_K": 2500,
+          "purity_target_percent": 99.0,
+          "method": "aluminothermic"
+        },
+        "facility": "refinery",
+        "duration": 180,
+        "energy": 8000,
+        "components": [
+          {
+            "thing": "chromium-ore",
+            "quantity": 3,
+            "unit": "kg"
+          }
+        ]
+      }
+    },
+    {
+      "id": "steel",
+      "type": "alloy",
+      "name": "Steel",
+      "description": "Iron-carbon alloy. Workhorse structural material.",
+      "tags": [
+        "metal",
+        "ferrous",
+        "structural",
+        "alloy"
+      ],
+      "properties": {
+        "density_kg_m3": 7850,
+        "melting_point_K": 1700,
+        "tensile_strength_MPa": 860,
+        "hardness_brinell": 200,
+        "corrosion_resistance": "low",
+        "magnetic": true,
+        "composition": {
+          "iron": 0.98,
+          "carbon": 0.02
+        },
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "alloying"
+        ],
+        "output_quantity": 1,
+        "parameters": {
+          "temperature_K": 1900,
+          "carbon_content_percent": 2.0,
+          "method": "basic_oxygen"
+        },
+        "byproducts": [
+          {
+            "thing": "slag",
+            "quantity": 0.05,
+            "probability": 1
+          }
+        ],
+        "facility": "arc-furnace",
+        "duration": 90,
+        "energy": 6000,
+        "components": [
+          {
+            "thing": "iron",
+            "quantity": 0.98,
+            "unit": "kg"
+          },
+          {
+            "thing": "carbon",
+            "quantity": 0.02,
+            "unit": "kg"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stainless-steel",
+      "type": "alloy",
+      "name": "Stainless Steel",
+      "description": "Chromium-enriched steel alloy. Corrosion-resistant structural material.",
+      "tags": [
+        "metal",
+        "ferrous",
+        "structural",
+        "alloy",
+        "corrosion-resistant"
+      ],
+      "properties": {
+        "density_kg_m3": 8000,
+        "melting_point_K": 1700,
+        "tensile_strength_MPa": 860,
+        "hardness_brinell": 220,
+        "corrosion_resistance": "excellent",
+        "magnetic": false,
+        "composition": {
+          "iron": 0.72,
+          "chromium": 0.18,
+          "nickel": 0.08,
+          "carbon": 0.02
+        },
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "alloying"
+        ],
+        "output_quantity": 1,
+        "parameters": {
+          "temperature_K": 1900,
+          "chromium_content_percent": 18.0,
+          "method": "argon_oxygen_decarburization"
+        },
+        "facility": "arc-furnace",
+        "duration": 150,
+        "energy": 9000,
+        "components": [
+          {
+            "thing": "iron",
+            "quantity": 0.72,
+            "unit": "kg"
+          },
+          {
+            "thing": "chromium",
+            "quantity": 0.18,
+            "unit": "kg"
+          },
+          {
+            "thing": "carbon",
+            "quantity": 0.02,
+            "unit": "kg"
+          }
+        ]
+      }
+    },
+    {
+      "id": "steel-plate",
+      "type": "part",
+      "name": "Steel Plate",
+      "description": "Flat structural steel panel. Used in hull construction and armor.",
+      "tags": [
+        "structural",
+        "panel",
+        "manufactured"
+      ],
+      "properties": {
+        "material": "steel",
+        "thickness_mm": 12,
+        "dimensions_cm": [
+          100,
+          100
+        ],
+        "mass_kg": 9.4,
+        "tensile_strength_MPa": 860,
+        "size_msqu": 4
+      },
+      "recipe": {
+        "process": [
+          "machining"
+        ],
+        "output_quantity": 1,
+        "parameters": {
+          "method": "hot_rolling",
+          "tolerance_mm": 0.5
+        },
+        "byproducts": [
+          {
+            "thing": "steel-scrap",
+            "quantity": 0.6,
+            "probability": 1
+          }
+        ],
+        "facility": "rolling-mill",
+        "duration": 30,
+        "energy": 1500,
+        "components": [
+          {
+            "thing": "steel",
+            "quantity": 10,
+            "unit": "kg"
+          }
+        ]
+      }
+    },
+    {
+      "id": "hull-frame-section",
+      "type": "assembly",
+      "name": "Hull Frame Section",
+      "description": "Structural frame segment for spacecraft hull construction.",
+      "tags": [
+        "structural",
+        "hull",
+        "spacecraft"
+      ],
+      "properties": {
+        "mass_kg": 120,
+        "structural_integrity": 0.95,
+        "pressure_rating_atm": 3.0,
+        "dimensions_m": [
+          2,
+          2,
+          0.3
+        ],
+        "size_msqu": 30
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "output_quantity": 1,
+        "parameters": {
+          "method": "welded_riveted",
+          "inspection_required": true
+        },
+        "facility": "assembly-bay",
+        "duration": 600,
+        "energy": 3000,
+        "components": [
+          {
+            "thing": "steel-plate",
+            "quantity": 8,
+            "unit": "unit"
+          },
+          {
+            "thing": "stainless-steel-rivet",
+            "quantity": 64,
+            "unit": "unit"
+          },
+          {
+            "thing": "sealant-compound",
+            "quantity": 2,
+            "unit": "kg"
+          }
+        ]
+      }
+    },
+    {
+      "id": "slag",
+      "type": "material",
+      "name": "Slag",
+      "description": "Waste byproduct from smelting and refining. Can be reprocessed for trace minerals.",
+      "tags": [
+        "waste",
+        "byproduct",
+        "recyclable"
+      ],
+      "properties": {
+        "density_kg_m3": 2800,
+        "recyclable": true,
+        "trace_minerals": true,
+        "size_msqu": 1
+      },
+      "recipe": null
+    },
+    {
+      "id": "steel-scrap",
+      "type": "material",
+      "name": "Steel Scrap",
+      "description": "Machining waste from steel fabrication. Fully recyclable.",
+      "tags": [
+        "waste",
+        "byproduct",
+        "recyclable",
+        "metal"
+      ],
+      "properties": {
+        "base_material": "steel",
+        "recyclable": true,
+        "size_msqu": 1
+      },
+      "recipe": null
+    },
+    {
+      "id": "copper-ore",
+      "type": "ore",
+      "name": "Copper Ore",
+      "description": "Native copper-bearing mineral. Common in planetary crusts. Essential for electrical systems.",
+      "tags": [
+        "metal",
+        "common",
+        "mineable",
+        "conductive"
+      ],
+      "properties": {
+        "base_element": "copper",
+        "density_kg_m3": 4200,
+        "abundance": "common",
+        "yield_percent": 70,
+        "size_msqu": 2
+      },
+      "recipe": null
+    },
+    {
+      "id": "silicon-ore",
+      "type": "ore",
+      "name": "Silicate Deposit",
+      "description": "Abundant silicon-bearing mineral. Found in virtually all rocky worlds.",
+      "tags": [
+        "nonmetal",
+        "common",
+        "mineable",
+        "semiconductor"
+      ],
+      "properties": {
+        "base_element": "silicon",
+        "density_kg_m3": 2650,
+        "abundance": "very_common",
+        "yield_percent": 50,
+        "size_msqu": 2
+      },
+      "recipe": null
+    },
+    {
+      "id": "hydrogen-ice",
+      "type": "ore",
+      "name": "Hydrogen Ice",
+      "description": "Frozen hydrogen deposits. Found on cold moons, comets, and polar regions.",
+      "tags": [
+        "gas",
+        "common",
+        "mineable",
+        "fuel-source"
+      ],
+      "properties": {
+        "base_element": "hydrogen",
+        "density_kg_m3": 70,
+        "abundance": "common",
+        "yield_percent": 90,
+        "size_msqu": 3
+      },
+      "recipe": null
+    },
+    {
+      "id": "clay",
+      "type": "material",
+      "name": "Clay",
+      "description": "Natural aluminosilicate. Used for primitive construction and ceramics.",
+      "tags": [
+        "natural",
+        "common",
+        "ceramic-source"
+      ],
+      "properties": {
+        "density_kg_m3": 1750,
+        "abundance": "very_common",
+        "fire_resistance": "moderate",
+        "size_msqu": 1
+      },
+      "recipe": null
+    },
+    {
+      "id": "rubber-sap",
+      "type": "material",
+      "name": "Rubber Sap",
+      "description": "Natural latex harvested from native flora. Base for sealing compounds.",
+      "tags": [
+        "natural",
+        "organic",
+        "common",
+        "harvestable"
+      ],
+      "properties": {
+        "density_kg_m3": 920,
+        "abundance": "common",
+        "elasticity": "high",
+        "size_msqu": 1
+      },
+      "recipe": null
+    },
+    {
+      "id": "copper",
+      "type": "element",
+      "name": "Copper",
+      "description": "Highly conductive refined metal. Essential for wiring and electrical systems.",
+      "tags": [
+        "metal",
+        "conductive",
+        "common"
+      ],
+      "properties": {
+        "symbol": "Cu",
+        "atomic_number": 29,
+        "density_kg_m3": 8960,
+        "melting_point_K": 1358,
+        "electrical_conductivity": "excellent",
+        "purity_percent": 99.5,
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "refining"
+        ],
+        "components": [
+          {
+            "thing": "copper-ore",
+            "quantity": 2,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "blast-furnace",
+        "duration": 90,
+        "energy": 4000,
+        "parameters": {
+          "temperature_K": 1400
+        }
+      }
+    },
+    {
+      "id": "silicon",
+      "type": "element",
+      "name": "Silicon",
+      "description": "Refined semiconductor. Foundation of all computing and solar technology.",
+      "tags": [
+        "nonmetal",
+        "semiconductor"
+      ],
+      "properties": {
+        "symbol": "Si",
+        "atomic_number": 14,
+        "density_kg_m3": 2330,
+        "melting_point_K": 1687,
+        "purity_percent": 99.9,
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "refining"
+        ],
+        "components": [
+          {
+            "thing": "silicon-ore",
+            "quantity": 3,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "refinery",
+        "duration": 240,
+        "energy": 12000,
+        "parameters": {
+          "temperature_K": 2000,
+          "method": "czochralski"
+        }
+      }
+    },
+    {
+      "id": "hydrogen",
+      "type": "element",
+      "name": "Hydrogen",
+      "description": "Purified hydrogen gas. Versatile fuel and chemical feedstock.",
+      "tags": [
+        "gas",
+        "fuel-source",
+        "common"
+      ],
+      "properties": {
+        "symbol": "H",
+        "atomic_number": 1,
+        "density_kg_m3": 0.089,
+        "melting_point_K": 14,
+        "purity_percent": 99.0,
+        "size_msqu": 4
+      },
+      "recipe": {
+        "process": [
+          "refining"
+        ],
+        "components": [
+          {
+            "thing": "hydrogen-ice",
+            "quantity": 1.5,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "refinery",
+        "duration": 30,
+        "energy": 500,
+        "parameters": {
+          "method": "sublimation"
+        }
+      }
+    },
+    {
+      "id": "clay-furnace",
+      "type": "assembly",
+      "name": "Clay Furnace",
+      "description": "Primitive kiln built from clay. Capable of basic smelting and firing ceramics. The first step up from raw materials.",
+      "tags": [
+        "facility",
+        "primitive",
+        "smelting"
+      ],
+      "properties": {
+        "max_temperature_K": 1500,
+        "capacity_kg": 50,
+        "durability": "low",
+        "size_msqu": 20
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "clay",
+            "quantity": 200,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": null,
+        "duration": 3600,
+        "energy": 500,
+        "parameters": {
+          "method": "hand_built",
+          "curing": "fire_hardened"
+        }
+      }
+    },
+    {
+      "id": "sealant-compound",
+      "type": "compound",
+      "name": "Sealant Compound",
+      "description": "Flexible airtight sealant for hull joints and pressure boundaries.",
+      "tags": [
+        "sealant",
+        "airtight",
+        "flexible"
+      ],
+      "properties": {
+        "density_kg_m3": 1200,
+        "pressure_rating_atm": 5.0,
+        "temperature_range_K": [
+          150,
+          500
+        ],
+        "elasticity": "high",
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "polymerization"
+        ],
+        "components": [
+          {
+            "thing": "rubber-sap",
+            "quantity": 2,
+            "unit": "kg"
+          },
+          {
+            "thing": "carbon",
+            "quantity": 0.5,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "refinery",
+        "duration": 60,
+        "energy": 1000,
+        "parameters": {
+          "method": "vulcanization"
+        }
+      }
+    },
+    {
+      "id": "stainless-steel-rivet",
+      "type": "part",
+      "name": "Stainless Steel Rivet",
+      "description": "Corrosion-resistant structural fastener.",
+      "tags": [
+        "fastener",
+        "structural",
+        "manufactured"
+      ],
+      "properties": {
+        "material": "stainless-steel",
+        "mass_kg": 0.05,
+        "shear_strength_MPa": 500,
+        "size_msqu": 0.1
+      },
+      "recipe": {
+        "process": [
+          "casting"
+        ],
+        "components": [
+          {
+            "thing": "stainless-steel",
+            "quantity": 0.06,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "foundry",
+        "duration": 5,
+        "energy": 100,
+        "parameters": {
+          "method": "die_casting"
+        }
+      }
+    },
+    {
+      "id": "copper-wire",
+      "type": "part",
+      "name": "Copper Wire",
+      "description": "Drawn copper conductor. Basis of all electrical wiring.",
+      "tags": [
+        "electrical",
+        "conductive",
+        "manufactured"
+      ],
+      "properties": {
+        "material": "copper",
+        "gauge_awg": 14,
+        "mass_per_meter_kg": 0.012,
+        "resistance_ohm_per_m": 0.0083,
+        "size_msqu": 0.5
+      },
+      "recipe": {
+        "process": [
+          "machining"
+        ],
+        "components": [
+          {
+            "thing": "copper",
+            "quantity": 1,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 80,
+        "parameters": {
+          "method": "wire_drawing",
+          "gauge_awg": 14
+        },
+        "facility": "rolling-mill",
+        "duration": 20,
+        "energy": 800
+      }
+    },
+    {
+      "id": "silicon-wafer",
+      "type": "part",
+      "name": "Silicon Wafer",
+      "description": "Thin semiconductor substrate. Foundation of circuit fabrication.",
+      "tags": [
+        "semiconductor",
+        "electronic",
+        "manufactured"
+      ],
+      "properties": {
+        "material": "silicon",
+        "thickness_mm": 0.5,
+        "diameter_mm": 200,
+        "purity_percent": 99.99,
+        "size_msqu": 0.5
+      },
+      "recipe": {
+        "process": [
+          "machining"
+        ],
+        "components": [
+          {
+            "thing": "silicon",
+            "quantity": 0.5,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "refinery",
+        "duration": 120,
+        "energy": 5000,
+        "parameters": {
+          "method": "wafer_slicing"
+        }
+      }
+    },
+    {
+      "id": "steel-pipe",
+      "type": "part",
+      "name": "Steel Pipe",
+      "description": "Hollow steel tube for fluid transport, structural framing, and exhaust systems.",
+      "tags": [
+        "structural",
+        "piping",
+        "manufactured"
+      ],
+      "properties": {
+        "material": "steel",
+        "outer_diameter_mm": 60,
+        "wall_thickness_mm": 5,
+        "length_m": 2,
+        "mass_kg": 8.5,
+        "size_msqu": 3
+      },
+      "recipe": {
+        "process": [
+          "machining"
+        ],
+        "components": [
+          {
+            "thing": "steel",
+            "quantity": 10,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "rolling-mill",
+        "duration": 45,
+        "energy": 2000,
+        "parameters": {
+          "method": "seamless_rolling"
+        },
+        "byproducts": [
+          {
+            "thing": "steel-scrap",
+            "quantity": 1.5,
+            "probability": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "steel-nozzle",
+      "type": "part",
+      "name": "Steel Nozzle",
+      "description": "Convergent-divergent nozzle for thrust vectoring. Machined from solid steel.",
+      "tags": [
+        "propulsion",
+        "manufactured",
+        "precision"
+      ],
+      "properties": {
+        "material": "steel",
+        "throat_diameter_mm": 80,
+        "exit_diameter_mm": 200,
+        "mass_kg": 25,
+        "size_msqu": 6
+      },
+      "recipe": {
+        "process": [
+          "casting",
+          "machining"
+        ],
+        "components": [
+          {
+            "thing": "steel",
+            "quantity": 35,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "foundry",
+        "duration": 180,
+        "energy": 5000,
+        "parameters": {
+          "method": "investment_casting_then_cnc"
+        },
+        "byproducts": [
+          {
+            "thing": "steel-scrap",
+            "quantity": 10,
+            "probability": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "liquid-hydrogen",
+      "type": "fuel",
+      "name": "Liquid Hydrogen",
+      "description": "Cryogenically compressed hydrogen. Basic chemical rocket propellant.",
+      "tags": [
+        "fuel",
+        "cryogenic",
+        "propellant"
+      ],
+      "properties": {
+        "density_kg_m3": 70.8,
+        "energy_density_MJ_per_kg": 142,
+        "boiling_point_K": 20.3,
+        "storage": "cryogenic_tank",
+        "size_msqu": 3
+      },
+      "recipe": {
+        "process": [
+          "distillation"
+        ],
+        "components": [
+          {
+            "thing": "hydrogen",
+            "quantity": 1.2,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "refinery",
+        "duration": 60,
+        "energy": 3000,
+        "parameters": {
+          "temperature_K": 20,
+          "method": "liquefaction"
+        }
+      }
+    },
+    {
+      "id": "basic-circuit-board",
+      "type": "component",
+      "name": "Basic Circuit Board",
+      "description": "Simple integrated circuit. Provides basic computational and control capability.",
+      "tags": [
+        "electronic",
+        "computing",
+        "control"
+      ],
+      "properties": {
+        "compute_flops": 1000000000.0,
+        "power_draw_W": 15,
+        "mass_kg": 0.3,
+        "size_msqu": 1
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "silicon-wafer",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 10,
+            "unit": "unit"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 120,
+        "energy": 500,
+        "parameters": {
+          "method": "surface_mount"
+        }
+      }
+    },
+    {
+      "id": "fuel-tank",
+      "type": "component",
+      "name": "Fuel Tank",
+      "description": "Pressurized cryogenic storage vessel for liquid propellant.",
+      "tags": [
+        "storage",
+        "propulsion",
+        "pressure-vessel"
+      ],
+      "properties": {
+        "capacity_L": 500,
+        "pressure_rating_atm": 10,
+        "mass_kg": 80,
+        "insulation": "basic_vacuum",
+        "size_msqu": 20,
+        "capacity_msqu": 50
+      },
+      "recipe": {
+        "process": [
+          "welding",
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "steel-plate",
+            "quantity": 6,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-pipe",
+            "quantity": 2,
+            "unit": "unit"
+          },
+          {
+            "thing": "sealant-compound",
+            "quantity": 3,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 300,
+        "energy": 2000,
+        "parameters": {
+          "method": "welded_pressure_vessel",
+          "pressure_test_atm": 15
+        }
+      }
+    },
+    {
+      "id": "basic-thruster",
+      "type": "assembly",
+      "name": "Basic Chemical Thruster",
+      "description": "Simple hydrogen-burning rocket engine. Low thrust, reliable. Gets you to orbit and not much further.",
+      "tags": [
+        "propulsion",
+        "engine",
+        "chemical",
+        "spacecraft"
+      ],
+      "properties": {
+        "thrust_kN": 50,
+        "specific_impulse_s": 350,
+        "mass_kg": 120,
+        "fuel_type": "liquid-hydrogen",
+        "burn_rate_kg_s": 0.5,
+        "size_msqu": 40
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "steel-nozzle",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-pipe",
+            "quantity": 4,
+            "unit": "unit"
+          },
+          {
+            "thing": "fuel-tank",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "basic-circuit-board",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 20,
+            "unit": "unit"
+          },
+          {
+            "thing": "sealant-compound",
+            "quantity": 2,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 1800,
+        "energy": 8000,
+        "parameters": {
+          "method": "integrated_engine_assembly",
+          "test_fire_required": true
+        }
+      }
+    },
+    {
+      "id": "basic-life-support",
+      "type": "assembly",
+      "name": "Basic Life Support Module",
+      "description": "Minimal atmospheric recycling and temperature regulation. Keeps one crew alive in a sealed cabin.",
+      "tags": [
+        "life-support",
+        "environmental",
+        "spacecraft"
+      ],
+      "properties": {
+        "crew_capacity": 1,
+        "air_recycling_hours": 72,
+        "mass_kg": 60,
+        "power_draw_W": 200,
+        "size_msqu": 25
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "steel-pipe",
+            "quantity": 4,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-plate",
+            "quantity": 2,
+            "unit": "unit"
+          },
+          {
+            "thing": "basic-circuit-board",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 10,
+            "unit": "unit"
+          },
+          {
+            "thing": "sealant-compound",
+            "quantity": 2,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 900,
+        "energy": 4000,
+        "parameters": {
+          "method": "sealed_module_assembly"
+        }
+      }
+    },
+    {
+      "id": "basic-nav-computer",
+      "type": "component",
+      "name": "Basic Navigation Computer",
+      "description": "Minimal flight computer. Handles thrust vectoring, orbital calculations, and basic autopilot.",
+      "tags": [
+        "electronic",
+        "computing",
+        "navigation",
+        "spacecraft"
+      ],
+      "properties": {
+        "compute_flops": 5000000000.0,
+        "power_draw_W": 50,
+        "mass_kg": 5,
+        "nav_accuracy": "low",
+        "size_msqu": 2
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "basic-circuit-board",
+            "quantity": 4,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 15,
+            "unit": "unit"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 240,
+        "energy": 1000,
+        "parameters": {
+          "method": "integrated_computing_module"
+        }
+      }
+    },
+    {
+      "id": "cargo-bay-small",
+      "type": "assembly",
+      "name": "Small Cargo Bay",
+      "description": "Minimal pressurized cargo hold. Just enough to carry supplies and a few trade goods.",
+      "tags": [
+        "storage",
+        "cargo",
+        "spacecraft"
+      ],
+      "properties": {
+        "mass_kg": 200,
+        "pressure_rating_atm": 1.5,
+        "max_payload_kg": 500,
+        "size_msqu": 50,
+        "capacity_msqu": 25
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "hull-frame-section",
+            "quantity": 2,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-plate",
+            "quantity": 4,
+            "unit": "unit"
+          },
+          {
+            "thing": "sealant-compound",
+            "quantity": 3,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 600,
+        "energy": 3000,
+        "parameters": {
+          "method": "modular_bay_construction"
+        }
+      }
+    },
+    {
+      "id": "scout-ship",
+      "type": "assembly",
+      "name": "Scout Ship",
+      "description": "Basic single-crew exploration vessel. Minimal cargo, basic propulsion, limited range. The simplest thing that can get you between worlds. Every spacefaring civilization starts here.",
+      "tags": [
+        "spacecraft",
+        "ship",
+        "scout",
+        "starter"
+      ],
+      "properties": {
+        "class": "scout",
+        "crew_capacity": 1,
+        "mass_dry_kg": 2200,
+        "mass_loaded_kg": 3500,
+        "cargo_max_payload_kg": 500,
+        "delta_v_m_s": 8000,
+        "thrust_kN": 50,
+        "range": "intra-system",
+        "hull_integrity": 0.85,
+        "sensors": "basic",
+        "weapons": null,
+        "ftl_capable": false,
+        "size_msqu": 800,
+        "cargo_capacity_msqu": 25
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "hull-frame-section",
+            "quantity": 6,
+            "unit": "unit"
+          },
+          {
+            "thing": "basic-thruster",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "basic-life-support",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "basic-nav-computer",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "cargo-bay-small",
+            "quantity": 1,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-plate",
+            "quantity": 12,
+            "unit": "unit"
+          },
+          {
+            "thing": "stainless-steel-rivet",
+            "quantity": 200,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 50,
+            "unit": "unit"
+          },
+          {
+            "thing": "sealant-compound",
+            "quantity": 10,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 7200,
+        "energy": 50000,
+        "parameters": {
+          "method": "full_spacecraft_integration",
+          "pressure_test_required": true,
+          "systems_check_required": true
+        }
+      }
+    },
+    {
+      "id": "blast-furnace",
+      "type": "assembly",
+      "name": "Blast Furnace",
+      "description": "High-temperature smelting furnace for refining metals from ore. Upgraded from clay furnace.",
+      "tags": [
+        "facility",
+        "smelting",
+        "industrial"
+      ],
+      "properties": {
+        "max_temperature_K": 2000,
+        "capacity_kg": 500,
+        "durability": "moderate",
+        "size_msqu": 100
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "clay",
+            "quantity": 500,
+            "unit": "kg"
+          },
+          {
+            "thing": "iron",
+            "quantity": 50,
+            "unit": "kg"
+          },
+          {
+            "thing": "steel-pipe",
+            "quantity": 4,
+            "unit": "unit"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "clay-furnace",
+        "duration": 7200,
+        "energy": 10000,
+        "parameters": {
+          "method": "brick_construction"
+        }
+      }
+    },
+    {
+      "id": "refinery",
+      "type": "assembly",
+      "name": "Refinery",
+      "description": "Chemical processing facility for purification, distillation, and synthesis.",
+      "tags": [
+        "facility",
+        "chemical",
+        "industrial"
+      ],
+      "properties": {
+        "max_temperature_K": 3500,
+        "capacity_kg": 200,
+        "processes": [
+          "refining",
+          "distillation",
+          "synthesis",
+          "polymerization"
+        ],
+        "size_msqu": 200
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "steel-plate",
+            "quantity": 20,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-pipe",
+            "quantity": 10,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 30,
+            "unit": "unit"
+          },
+          {
+            "thing": "sealant-compound",
+            "quantity": 5,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "assembly-bay",
+        "duration": 14400,
+        "energy": 20000,
+        "parameters": {
+          "method": "modular_construction"
+        }
+      }
+    },
+    {
+      "id": "foundry",
+      "type": "assembly",
+      "name": "Foundry",
+      "description": "Metal casting facility. Produces precision parts from molten metal.",
+      "tags": [
+        "facility",
+        "casting",
+        "industrial"
+      ],
+      "properties": {
+        "max_temperature_K": 2500,
+        "capacity_kg": 100,
+        "precision": "moderate",
+        "size_msqu": 150
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "steel-plate",
+            "quantity": 10,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-pipe",
+            "quantity": 6,
+            "unit": "unit"
+          },
+          {
+            "thing": "clay",
+            "quantity": 100,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "blast-furnace",
+        "duration": 10800,
+        "energy": 15000,
+        "parameters": {
+          "method": "industrial_construction"
+        }
+      }
+    },
+    {
+      "id": "rolling-mill",
+      "type": "assembly",
+      "name": "Rolling Mill",
+      "description": "Mechanical forming facility. Produces plates, pipes, wire, and structural shapes.",
+      "tags": [
+        "facility",
+        "machining",
+        "industrial"
+      ],
+      "properties": {
+        "max_force_kN": 5000,
+        "capacity_kg": 1000,
+        "products": [
+          "plates",
+          "pipes",
+          "wire",
+          "rods"
+        ],
+        "size_msqu": 200
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "steel-plate",
+            "quantity": 15,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel",
+            "quantity": 200,
+            "unit": "kg"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 20,
+            "unit": "unit"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "foundry",
+        "duration": 14400,
+        "energy": 25000,
+        "parameters": {
+          "method": "heavy_industrial_construction"
+        }
+      }
+    },
+    {
+      "id": "arc-furnace",
+      "type": "assembly",
+      "name": "Arc Furnace",
+      "description": "Electric arc furnace for high-temperature alloying. Required for steel and advanced alloys.",
+      "tags": [
+        "facility",
+        "alloying",
+        "industrial"
+      ],
+      "properties": {
+        "max_temperature_K": 3500,
+        "capacity_kg": 500,
+        "power_draw_kW": 1000,
+        "size_msqu": 150
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "steel-plate",
+            "quantity": 12,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 50,
+            "unit": "unit"
+          },
+          {
+            "thing": "carbon",
+            "quantity": 20,
+            "unit": "kg"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "foundry",
+        "duration": 10800,
+        "energy": 30000,
+        "parameters": {
+          "method": "electrical_industrial_construction"
+        }
+      }
+    },
+    {
+      "id": "assembly-bay",
+      "type": "assembly",
+      "name": "Assembly Bay",
+      "description": "Large enclosed workspace for constructing complex assemblies, components, and spacecraft.",
+      "tags": [
+        "facility",
+        "assembly",
+        "industrial"
+      ],
+      "properties": {
+        "crane_capacity_kg": 5000,
+        "environmental_control": true,
+        "size_msqu": 500,
+        "workspace_msqu": 2000
+      },
+      "recipe": {
+        "process": [
+          "assembly"
+        ],
+        "components": [
+          {
+            "thing": "hull-frame-section",
+            "quantity": 8,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-plate",
+            "quantity": 20,
+            "unit": "unit"
+          },
+          {
+            "thing": "steel-pipe",
+            "quantity": 10,
+            "unit": "unit"
+          },
+          {
+            "thing": "copper-wire",
+            "quantity": 40,
+            "unit": "unit"
+          }
+        ],
+        "output_quantity": 1,
+        "facility": "foundry",
+        "duration": 28800,
+        "energy": 40000,
+        "parameters": {
+          "method": "large_structure_construction"
+        }
+      }
+    }
+  ]
+}

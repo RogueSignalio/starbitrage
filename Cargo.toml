@@ -1,0 +1,86 @@
+[workspace]
+# Renamed `tw` -> `sb` (issue #112): the CLI client crate is now `sb`.
+members = [".", "sb"]
+default-members = [".", "sb"]
+resolver = "3"
+
+# Workspace-inherited packaging metadata (issue #112, A1).
+# WHY a workspace-level `license-file`: a literal `license-file = "LICENSE"`
+# inside sb/Cargo.toml resolves relative to the MEMBER crate directory and
+# fails `cargo package -p sb` ("does not appear to exist relative to .../sb")
+# on cargo >= 1.95, while `license-file.workspace = true` resolves against the
+# workspace root, where LICENSE actually lives.
+[workspace.package]
+license-file = "LICENSE"
+homepage = "https://starbitrage.roguesignal.io"
+repository = "https://github.com/RogueSignalio/starbitrage"
+
+[package]
+name = "starbitrage"
+version = "0.9.2"
+# WHY the explicit version lives here (not `[workspace.package] version`):
+# tests/release_version.rs derives the expected binary version from THIS
+# package table, and TC-112-003/TC-111-090 pin it literally.
+edition = "2021"
+# Inherits the workspace-root LICENSE (PolyForm-Noncommercial-1.0.0).
+# NOTE: `license =` must never be set alongside `license-file` (TC-112-005).
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Starbitrage decentralized peer-to-peer space trading daemon and core engine"
+# MSRV 1.85 — the first stable Rust that understands edition2024 Cargo.toml
+# manifests. Multiple transitive deps (base64ct, clap_lex, etc.) now publish
+# with edition = "2024", and Cargo < 1.85 cannot even parse their manifests.
+# Distro-packaged Rust on older LTS releases (e.g. Ubuntu 24.04) is too old;
+# install.sh will offer to install current Rust via rustup when needed.
+rust-version = "1.85"
+
+[dependencies]
+# --- existing game engine dependencies ---
+sha3 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+hex = "0.4"
+# --- Phase 1: P2P daemon dependencies ---
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "time", "fs", "signal"] }
+libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "identify", "dns", "kad", "macros", "request-response", "ping", "relay", "dcutr", "autonat"] }
+toml = "0.8"
+toml_edit = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hkdf = "0.12"
+sha2 = "0.10"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+rpassword = "7.3"
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+tempfile = "3"
+
+[dev-dependencies]
+# NOTE (#123 / TC-123-005): the duplicate `tempfile = "3"` entry that sat
+# here was removed. WHY it was redundant: `tempfile` is already a
+# production dependency above (src/daemon/migration.rs and
+# src/daemon/bandwidth.rs call tempfile::NamedTempFile::new_in for atomic
+# persistence), and [dependencies] are linked into every test target of
+# this crate, so the [dev-dependencies] duplicate resolved to the same
+# crate version anyway.
+assert_cmd = "2"
+predicates = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+libc = "0.2"
+tracing-test = "0.2"
+
+[[bin]]
+name = "sbd"
+path = "src/bin/sbd.rs"
+
+[[bin]]
+name = "sbadmin"
+path = "src/bin/sbadmin.rs"

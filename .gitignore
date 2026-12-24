@@ -1,0 +1,26 @@
+# .gitignore
+# Runtime database (never tracked).  #120 3A: the pre-rename legacy
+# filename entries were removed with the legacy migration machinery —
+# operator machines and dev checkouts with an old-named database file
+# are handled by the operator, not by git ignore entries.
+starbitrage.db
+starbitrage.db-journal
+/target
+**/*.pyc
+__pycache__
+*.swp
+.DS_Store
+
+# Research notes — local working material, not tracked
+/research
+
+# Bootstrap-node deployment database — operator-specific, not for the repo
+galactic-center-seed.db
+
+# Internal SE/QA process artifacts — not for the public repo
+# issue #73
+/qa/
+docs/test-cases-*
+tests/TEST-CASES-*
+tests/test-cases-*
+tests/TEST_CASES.md

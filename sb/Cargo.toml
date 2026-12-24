@@ -1,0 +1,36 @@
+[package]
+name = "sb"
+version = "0.9.2"
+edition = "2021"
+rust-version = "1.85"
+# Inherits the workspace-root LICENSE (PolyForm-Noncommercial-1.0.0).
+# WHY `license-file.workspace = true` instead of a bare relative
+# `license-file = "LICENSE"`: the literal form resolves against THIS member
+# directory and breaks `cargo package -p sb` on cargo >= 1.95 (the LICENSE
+# lives at the workspace root); workspace inheritance resolves it correctly
+# (issue #112, TC-112-005). `license =` must never be set alongside it.
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Starbitrage CLI client"
+
+# `sb` is a thin JSON-RPC client that talks to `sbd` via Unix socket for most
+# commands.  The `init` subcommand is an exception: it runs entirely offline
+# (before the daemon exists) and directly initialises the SQLite schema using
+# the `starbitrage` storage library.
+
+[[bin]]
+name = "sb"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "time"] }
+anyhow = "1"
+starbitrage = { path = ".." }
+
+[dev-dependencies]
+tempfile = "3"
+rusqlite = { version = "0.32", features = ["bundled"] }
