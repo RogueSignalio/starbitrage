@@ -1,11 +1,28 @@
-/* Starbitrage — Star System Visualizer styles (scaffold).
-   The full Deep-Space Observatory design system lands with issue #16
-   Chunk 4 (DESIGN.md tokens: #0305050a void, #f0f2fa starlight,
-   ui-monospace telemetry). Placeholder presentational shell only. */
+/* Starbitrage — Star System Visualizer (Deep-Space Observatory design system).
+   Tokens per DESIGN.md: void #03050a, starlight #f0f2fa, glass
+   rgba(240, 242, 250, 0.12), anomaly slate #6e7688, monospace telemetry. */
 
 :root {
   --sb-void: #03050a;
   --sb-starlight: #f0f2fa;
+  --sb-glass: rgba(240, 242, 250, 0.12);
+  --sb-glass-fill: rgba(3, 5, 10, 0.55);
+  --sb-anomaly: #6e7688;
+
+  /* Spectral class tokens (DESIGN.md). */
+  --sb-spec-o: #6fa8ff;
+  --sb-spec-b: #9bbcff;
+  --sb-spec-a: #dce5ff;
+  --sb-spec-f: #fbf8e8;
+  --sb-spec-g: #ffe39f;
+  --sb-spec-k: #ffb56b;
+  --sb-spec-m: #ff6f52;
+  --sb-spec-wd: #c7e4ff;
+  --sb-spec-ns: #5ef2ff;
+  --sb-spec-bh: #b388ff;
+  --sb-spec-rg: #ff7b47;
+  --sb-spec-sg: #ff9e5e;
+  --sb-spec-bd: #9e4758;
 }
 
 html,
@@ -14,17 +31,233 @@ body {
   padding: 0;
   background: var(--sb-void);
   color: var(--sb-starlight);
-  font-family: ui-monospace, "JetBrains Mono", "Geist Mono", SFMono-Regular,
-    monospace;
+  font-family: ui-monospace, "JetBrains Mono", "Geist Mono", SFMono-Regular, monospace;
+  overflow: hidden;
+  height: 100%;
 }
 
-#app {
+#orrery {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+}
+
+/* --- HUD chrome: tracked uppercase stencil labels ----------------------- */
+
+#breadcrumb {
+  position: fixed;
+  top: 14px;
+  left: 16px;
+  z-index: 10;
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+#breadcrumb a {
+  color: rgba(240, 242, 250, 0.6);
+  cursor: pointer;
+  text-decoration: none;
+  margin-right: 4px;
+}
+#breadcrumb a:hover { color: var(--sb-starlight); }
+#breadcrumb span.here { color: var(--sb-starlight); margin-left: 4px; }
+
+#hud-top {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 10;
   display: flex;
-  min-height: 100vh;
-  align-items: center;
-  justify-content: center;
+  gap: 8px;
+}
+#hud-top input,
+#hud-top select {
+  background: var(--sb-glass-fill);
+  border: 1px solid var(--sb-glass);
+  border-radius: 4px;
+  color: var(--sb-starlight);
+  font: inherit;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  padding: 6px 10px;
+}
+#hud-top input::placeholder { color: rgba(240, 242, 250, 0.45); }
+
+#hud-controls {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  z-index: 10;
+  display: flex;
+  gap: 8px;
+}
+#hud-controls button {
+  background: var(--sb-void);
+  border: 1px solid var(--sb-glass);
+  border-radius: 2px;
+  color: var(--sb-starlight);
+  font: inherit;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+#hud-controls button:hover { border-color: rgba(240, 242, 250, 0.24); }
+#btn-live { border-color: var(--sb-spec-ns) !important; color: var(--sb-spec-ns); }
+
+/* --- Tooltip + survey cards (glass) ------------------------------------ */
+
+.glass-card {
+  background: var(--sb-glass-fill);
+  border: 1px solid var(--sb-glass);
+  border-radius: 6px;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
-canvas {
-  max-width: 100%;
+#tooltip {
+  position: fixed;
+  z-index: 20;
+  padding: 10px 12px;
+  font-size: 12px;
+  pointer-events: none;
+  max-width: 280px;
+}
+#tooltip .t-name {
+  font-size: 13px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+#tooltip .t-row { display: flex; justify-content: space-between; gap: 12px; opacity: 0.84; }
+#tooltip .t-row dt { opacity: 0.6; }
+
+#survey {
+  position: fixed;
+  right: 16px;
+  top: 64px;
+  bottom: 72px;
+  width: min(360px, 34vw);
+  z-index: 15;
+  padding: 14px 16px;
+  overflow-y: auto;
+  font-size: 12px;
+}
+#survey h2 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+#survey h3 {
+  margin: 14px 0 6px;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  opacity: 0.6;
+}
+#survey dl { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; margin: 0; }
+#survey dt { opacity: 0.6; }
+#survey dd { margin: 0; text-align: right; }
+.elem-bar {
+  display: grid;
+  grid-template-columns: 3em 1fr 4em;
+  gap: 8px;
+  align-items: center;
+  font-size: 11px;
+}
+.elem-bar .bar { height: 4px; background: rgba(240, 242, 250, 0.18); border-radius: 2px; overflow: hidden; }
+.elem-bar .bar i { display: block; height: 100%; background: var(--sb-starlight); opacity: 0.8; }
+.elem-dom .bar i { background: var(--sb-spec-g); }
+.elem-exotic .sym { color: var(--sb-spec-bh); }
+
+/* --- Offline anomaly overlay (#7) -------------------------------------- */
+
+#anomaly-banner {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  padding: 8px 16px;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--sb-anomaly);
+  border-color: rgba(110, 118, 136, 0.4);
+  background: rgba(3, 5, 10, 0.7);
+  white-space: nowrap;
+}
+body.anomaly #orrery { filter: saturate(0.45) brightness(0.8); }
+body.anomaly::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+  pointer-events: none;
+  background: radial-gradient(ellipse at center, transparent 55%, rgba(110, 118, 136, 0.28));
+}
+
+/* --- Event log ---------------------------------------------------------- */
+
+#event-log {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 18;
+  width: min(420px, 40vw);
+  max-height: 40vh;
+  display: flex;
+  flex-direction: column;
+}
+#event-log.collapsed #event-log-lines { display: none; }
+#event-log-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+}
+#event-log-toggle {
+  margin-left: auto;
+  background: none;
+  border: none;
+  color: var(--sb-starlight);
+  cursor: pointer;
+  font-size: 11px;
+}
+#event-log-lines {
+  margin: 0;
+  padding: 6px 12px 10px 26px;
+  font-size: 11px;
+  overflow-y: auto;
+  opacity: 0.84;
+}
+#event-log-lines li { margin: 2px 0; }
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sb-spec-ns);
+  display: inline-block;
+}
+.dot.offline { background: var(--sb-spec-m); animation: blink 1.2s infinite; }
+@keyframes blink { 50% { opacity: 0.25; } }
+#link-label { opacity: 0.6; }
+
+/* --- Responsive ---------------------------------------------------------- */
+
+@media (max-width: 720px) {
+  #survey {
+    left: 8px;
+    right: 8px;
+    top: auto;
+    bottom: 64px;
+    width: auto;
+    max-height: 42vh;
+  }
+  #event-log { width: min(90vw, 420px); }
+  #event-log.collapsed #event-log-lines ~ * { display: none; }
 }

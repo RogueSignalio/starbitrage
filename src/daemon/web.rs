@@ -523,12 +523,39 @@ async fn probe_coalesced(
         .probe_tx
         .send(cmd)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    // 5 s server-side timeout (Step 2 §5.2): a stalled probe answers
-    // offline instead of pinning the HTTP task.
-    let answer = tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // 5 s server-side backstop (Step 2 §5.2 / #16 Chunk 4 fix): a stalled
+    // or un-answerable probe NEVER 504s the HTTP task — the endpoint always
+    // returns 200 OK with `online: false` for an offline system (the
+    // staging E2E asserts exactly that with `curl -fsS`).  The backstop
+    // synthesizes the offline answer, stamps discovered_systems liveness
+    // offline, and emits SystemOffline on a true -> false transition.
+    // 503 SERVICE_UNAVAILABLE stays reserved for a CLOSED daemon channel.
+    let answer = match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) | Err(_) => {
+            let now_ms = now_unix_ms();
+            // Stamp liveness offline + emit the transition event (the
+            // daemon-side arms do the same on OutboundFailure/Unreachable).
+            if let Ok(conn) = state.db.lock() {
+                let _ = crate::daemon::galaxy::touch_discovered_liveness(
+                    &conn,
+                    system_id,
+                    false,
+                    now_ms,
+                );
+            }
+            let _ = state.galaxy_events.send(GalaxyUiEvent::SystemOffline {
+                system_id: system_id.to_string(),
+            });
+            ClockProbeAnswer {
+                online: false,
+                host_unix_ms: None,
+                rtt_ms: None,
+                clock_offset_ms: 0,
+                checked_at_ms: now_ms,
+            }
+        }
+    };
     state.store_probe(system_id, answer.clone());
     Ok(answer)
 }

@@ -728,8 +728,16 @@ pub const MAX_GALAXY_PAGE_SYSTEMS: usize = 12;
 /// Request timeout for the galaxy catalog protocol (Step 2 §4.2).
 pub const GALAXY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Inner timeout for forwarded system-clock probes (Step 2 §4.3 Tier C).
-pub const SYSTEM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Request timeout for `/starbitrage/system` probes (Step 2 §4.3).
+///
+/// #16 (SE Run #1692 Chunk 4 fix): 4 s, NOT 5 s.  The web layer's
+/// `/api/v1/systems/:id/clock` backstop synthesizes an offline answer after
+/// 5 s; a dead/offline remote host must settle INSIDE that window so the
+/// event loop's OutboundFailure (not the HTTP backstop) stamps liveness —
+/// otherwise a stopped host would 504 the HTTP task before the swarm
+/// reported the failure (TC-V0100-E2E-05's `curl -fsS` requires 200).
+/// 4 s + swarm loop latency settles comfortably under the 5 s backstop.
+pub const SYSTEM_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Signature domain for `SignedClockAttestation` (Step 2 §4.3).
 pub const SYSTEM_CLOCK_DOMAIN: &str = "starbitrage/system_clock";
