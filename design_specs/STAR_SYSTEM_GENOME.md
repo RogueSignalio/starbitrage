@@ -3,7 +3,7 @@
 *Design document for deterministic star system generation in Starbitrage*
 
 **Version:** 0.1 (Draft)
-**Last Updated:** 2026-03-30
+**Last Updated:** 2026-03-30 (v0.10.0 addendum, 2026-12-26: orbital phase/orientation bytes §4.8 and lunar Keplerian/ring geometry §9.7)
 
 ---
 
@@ -212,7 +212,9 @@ Each planet's 512-byte genome is derived from its star and orbital position.
 | 42 | max_rings | Maximum ring segments allowed in sub-orbital slots (caps ring-type sub-slots) |
 | 43 | sub_orbital_slots | Number of sub-orbital bodies: moons + rings (derived from mass, but stored) |
 | 44-47 | reserved_sub | Reserved for future sub-orbital parameters |
-| 48-63 | reserved | Future physical properties |
+| 48-49 | epoch_mean_anomaly | Epoch (t = 0) mean anomaly `M_0`: u16 big-endian, scaled `(raw / 65536) * 2π` into the half-open `[0, 2π)` — the visualizer orrery phase anchor (see §4.8) |
+| 50-51 | arg_of_periapsis | Argument of periapsis `ω`: u16 big-endian, scaled `(raw / 65536) * 2π` into the half-open `[0, 2π)` — orients the ellipse in the ecliptic plane |
+| 52-63 | reserved | Future physical properties |
 
 ### 4.2 Thermal Properties (Bytes 64-95)
 
@@ -324,6 +326,26 @@ Asteroid belts use the same 512-byte genome structure as planets but with `body_
 - **Additional:** Strategic value (mining potential), anomaly flags (derelicts, hidden bases)
 
 Belt slots are independent — a wide belt spanning multiple orbital indices is represented as multiple adjacent belt-type slots, each with its own genome derived from its own orbital_index.
+
+### 4.8 Orbital Phase & Orientation Bytes (`planet_genome[48..52]`, v0.10.0)
+
+Bytes 48–51 were reserved through v0.9.2 and are read additively from v0.10.0 onward (the Star System Visualizer). They carry no mass, type, thermal, geological, or elemental information — flipping them changes **only** the epoch orbital phase angles, leaving every field `parse_planet` reads, the star genome, and every genesis certificate bit-for-bit identical:
+
+```text
+raw_M0    = u16_be(planet_genome[48..50])
+raw_omega = u16_be(planet_genome[50..52])
+
+M_0    = (raw_M0    / 65536.0) * 2*pi      // half-open [0, 2*pi)
+omega  = (raw_omega / 65536.0) * 2*pi      // half-open [0, 2*pi)
+```
+
+* **Why the 65536 divisor:** `raw / 65536` is strictly `< 1`, so both angles live in the half-open `[0, 2π)` with no `0 == 2π` endpoint duplication (65535 maps to `6.283089434… < 2π`).
+* **Mean anomaly at time t (Unix ms):** `M(t) = rem_euclid(M_0 + 2π * frac(t), 2π)` with `frac(t) = rem_euclid(t_ms, T_ms) / T_ms`, `T_ms = T_days * 86_400_000` — Euclidean modulo so negative (pre-epoch) timestamps wrap identically in every runtime.
+* **Kepler solver:** fixed 6-iteration Newton-Raphson from `E_0 = M + e·sin(M)` on `M = E - e·sin(E)` (deterministic iteration count, converges below 1e-15 rad for all `e ≤ 0.3`).
+* **Position:** `ν = 2·atan2(√(1+e)·sin(E/2), √(1−e)·cos(E/2))`, `r = a(1 − e·cos E)`, `θ = ν + ω`, `(x, y) = (r·cos θ, r·sin θ)`.
+* **Asteroid-belt slots** reuse `raw_M0` as the belt radial-half-width entropy (`Δa = a·(0.04 + 0.06·(raw_M0 / 65535))`) and as the deterministic particle seed.
+
+Reference implementation: `src/physics/orbits.rs` (`planet_epoch_mean_anomaly`, `planet_arg_of_periapsis`, `kepler_orbit_position_2d`, `asteroid_belt_geometry`).
 
 ---
 
@@ -823,7 +845,9 @@ Within these slots, `max_rings` (byte 42) caps how many can be ring segments. On
 |-------|-------|-------------|
 | 0 | body_type | Moon or ring segment |
 | 1 | orbital_index | Position in sub-orbital sequence (0 = closest to parent) |
-| 2-47 | Physical properties | Mass, radius, gravity, rotation, tidal lock flag, orbital params |
+| 2-15 | Physical properties (core) | Mass, radius, gravity, rotation, tidal lock flag |
+| 16-23 | Orbital parameters | Lunar Keplerian orbit / ring band geometry (see §9.7) |
+| 24-47 | Physical properties (extended) | Reserved future sub-orbital properties |
 | 48-79 | Thermal/geological | Surface temp, geological activity, tidal heating, ice coverage |
 | 80-95 | Atmospheric | Thin atmosphere composition (if any), pressure |
 | 96-203 | Elemental composition | 54 elements × 2 bytes (see §9.4) |
@@ -861,6 +885,42 @@ Ring segments use the same 256-byte genome but with a ring-specific `body_type` 
 - Moon elements are a subset of parent planet's — a moon can't have elements its planet doesn't
 - Gas giant moons are often more interesting than the gas giant itself (ice moons with subsurface oceans, volcanic moons, etc.)
 - Moons may have thin atmospheres (Titan, Triton) — the atmospheric bytes support this
+
+### 9.7 Lunar Keplerian Orbits & Ring Band Geometry (`moon_genome[16..24]`, v0.10.0)
+
+Bytes 16–23 were reserved through v0.9.2 and are read additively from v0.10.0 onward. Because `SubOrbitalBodyType::Moon` and `SubOrbitalBodyType::RingSegment` are mutually exclusive variants of the same 256-byte genome (byte 0 + the `max_rings` cap decide which), the same eight bytes cleanly encode **lunar Keplerian orbital parameters** for `Moon` slots and **ring band inner/outer geometry** for `RingSegment` slots — with zero overlap and zero change to any existing hash, score, element, or genesis certificate:
+
+```text
+u_rad   = u16_be(moon_genome[16..18]) / 65535.0
+u_ecc   = u16_be(moon_genome[18..20]) / 65535.0
+u_phase = u16_be(moon_genome[20..22]) / 65536.0
+u_omega = u16_be(moon_genome[22..24]) / 65536.0
+```
+
+**`Moon` slots (moon_rank = 0-based index among moons of this planet):**
+
+```text
+a_m_Rp  = 3.8 + moon_rank*2.4 + moon_rank^1.35 * 0.9 + u_rad*1.1   // parent radii, >= 3.8 R_p
+e_m     = round(u_ecc * 0.08, 4)                                    // lunar eccentricity
+M_m0    = 2*pi * u_phase                                           // epoch mean anomaly, [0, 2*pi)
+omega_m = 2*pi * u_omega                                            // argument of periapsis, [0, 2*pi)
+
+T_m_days = 0.0585745 * (a_m_Rp * R_p)^1.5 / sqrt(max(M_p, 0.0005))
+```
+
+The period formula is physical: `0.0585745` Earth days is the circular-orbit period at `1 R_⊕` around `1 M_⊕` (`2π·√(R_⊕³/GM_⊕) = 5060.84 s`), with `R_p` in Earth radii and `M_p` in Earth masses. Real astrophysical periods emerge automatically — Earth's Moon (`a_m_Rp = 60.3`, `R_p = 1.0`, `M_p = 1.0`) lands at ≈ 27.4 days and Io (`a_m_Rp = 5.9`, `R_p = 11.2`, `M_p = 317.8`) at ≈ 1.77 days. The `max(M_p, 0.0005)` floor keeps zero-mass parents finite (no NaN/Inf). Moon positions `(x_Rp, y_Rp)` at time `t` use the exact same fixed 6-iteration Newton-Raphson Kepler solver as planets, with `a = a_m_Rp`, `e = e_m`, period `T_m_days`, `M_m0`, and `omega_m`.
+
+**`RingSegment` slots (ring_rank = 0-based index among ring segments of this planet):**
+
+```text
+r_inner_Rp = 1.35 + ring_rank*0.32 + u_rad*0.08          // Roche zone [1.35, 3.20] R_p
+r_outer_Rp = r_inner_Rp + 0.14 + u_ecc*0.14
+tau        = 0.25 + 0.65*u_phase                          // optical depth
+```
+
+Bands are concentric, monotonic, and non-overlapping in `ring_rank` (the `0.32 R_p` rank step dominates the `<= 0.08 R_p` inner jitter), strictly inside the Roche zone `1.35–3.20 R_p`, while every moon sits strictly outside it (`>= 3.8 R_p`). The inner-edge Keplerian rotation period follows the same planetary-mass formula as moons evaluated at `r_inner_Rp`.
+
+Reference implementation: `src/physics/orbits.rs` (`moon_orbital_params`, `moon_orbital_position_2d`, `ring_band_geometry`).
 
 ---
 

@@ -13,11 +13,11 @@ trap 'rm -rf "$T" "$MOCK_BIN" "$FAKE_HOME"' EXIT
 # Mock sbd binary that supports --init-config.
 sb_install_mock_sbd "$MOCK_BIN/sbd"
 
-# Mock sb binary that reports the current version (0.9.2).
+# Mock sb binary that reports the current version (0.10.0, #16 Chunk 5).
 cat > "$MOCK_BIN/sb" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1" == "--version" ]]; then
-    echo "sb 0.9.2"
+    echo "sb 0.10.0"
     exit 0
 fi
 echo "mock sb: unhandled arg $1" >&2
@@ -69,6 +69,6 @@ RC=$?
 
 VERSION_OUTPUT=$("$PREFIX/bin/sb" --version)
 echo "sb --version output: $VERSION_OUTPUT"
-[[ "$VERSION_OUTPUT" == *"0.9.2"* ]] || { echo "FAIL: sb --version does not report 0.9.2"; exit 1; }
+[[ "$VERSION_OUTPUT" == *"0.10.0"* ]] || { echo "FAIL: sb --version does not report 0.10.0"; exit 1; }
 
 echo "PASS: TC-88-032"

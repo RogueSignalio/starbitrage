@@ -21,6 +21,7 @@ should read [README.md](README.md) instead.**
 | **v0.9.0 (Starbitrage Rebrand & Unified Wire 1.0.0)** | ✅ Complete | Full Starbitrage rebrand (`#112`: `starbitrage` + `sb` crates; `sb`, `sbd`, `sbadmin` binaries; `PolyForm-Noncommercial-1.0.0` `LICENSE` + `MIT OR Apache-2.0` inbound `CONTRIBUTING.md`; `starbitrage/*` HKDF/Ed25519 domains with `node_keyfile.json` `PeerId` continuity), unified `1.0.0` wire protocol over 8 versionless `/starbitrage/*` streams (`starbitrage/0.9.0` Identify agent), `~/starbitrage` user install prefix (`#109`), `{data_dir}/sbd.pid` non-root PID default (`#119`) + partial-section serde defaults (`S1A`), `198.18.0.0/15` RFC 2544 private filtering (`#113`), multi-IP/DNS relay circuit matching (`#116`), outbound direct-TCP `PeerReachability::Direct` (`#117`), and installer/build/test hardening (`#103`–`#107`, `#118`, `S1B`). |
 | **v0.9.1 (Polish & Hardening)** | ✅ Complete | Load-derived `first_ever_start`, `merge_startup_config_peers`, address-less `PeerInfo` retention (`removed_peers == 0`), and immediate address-less bootstrap fallback (`#108`); `AppKeepalive` self-inflicted `ResponseOmission` guard and solicited `Pong` rate-limit exemption (`#122`); persisted `last_connection_type`, `null` disconnected `connection_type`, and widened 34-char `sb node peers` column (`#125`); clean `sbd --help` `--master-secret` operator prose (`#124`); `CARGO_BIN_EXE_sbd`-anchored `sb_bin_path()` and `Cargo.toml` `tempfile` dev-dependency dedup (`#123`); and 8-thread live-swarm test margins (`#118`; wire `PROTOCOL_VERSION` stays `1.0.0`, `starbitrage/0.9.1` Identify agent). |
 | **v0.9.2 (Clean-Slate Public Cutover)** | ✅ Complete | Galactic Center domain cutover to `starbitrage.roguesignal.io:4001` (PeerId `12D3KooWMP9JJjmr3ibHVKVtekpdCqD7xtk7JtsoPJuViTzJ6u5V`, `#120`), public repository at `https://github.com/RogueSignalio/starbitrage`, strict `STARBITRAGE_*`-only environment variable resolution with permanent fail-closed 256-bit `/dev/urandom` CSPRNG `keystore.pass` + `sbd.service.d/passphrase.conf` installer provisioning (`#120`), `0.9.2` version bump with wire `PROTOCOL_VERSION` pinned at `1.0.0` over versionless `/starbitrage/*` streams (`#120`), and deterministic `tc_122_005` rate-limiter re-seed under CPU contention (`#128`). |
+| **v0.10.0 (Star System Visualizer)** | ✅ Complete | Built-in opt-in read-only `axum 0.8` HTTP + WebSocket visualizer (`[web]`, `--web`, `--web-listen`, `GET /`, `/api/v1/{meta,galaxy,systems/:id,systems/:id/clock}`, `/ws/v1/events`), embedded zero-bundler `web/` with standalone `?backend=<url>` portability and Deep-Space Observatory `DESIGN.md`, wire `1.1.0` minor bump (`MIN_PROTOCOL_VERSION = "1.0.0"`) adding `/starbitrage/galaxy` and `/starbitrage/system` (`supports_galaxy_v1_1` capability-gated), SQLite `v7` additive `discovered_systems` catalog, Rust↔JS Keplerian `f64` parity (`src/physics/orbits.rs` ↔ `web/math.js`), `50 → 53` config migration backfill, genesis verification signature ordering fix, `storage::load_system` ring/position reload fix, and Git-free `v0.10.0.tar.gz` install documentation (`#16`). |
 
 Full design documents live in [`design_specs/`](design_specs/), with the master spec at [`design_specs/SPEC.md`](design_specs/SPEC.md).
 
@@ -60,23 +61,27 @@ All P2P communication is encrypted with the **Noise XX handshake** and multiplex
 
 | Protocol | ID | Description |
 |----------|----|-------------|
-| Identify | `/starbitrage/identify` | Announces `starbitrage/0.9.2` agent version and listen addresses (`cache_size = 0`, `push_listen_addr_updates = true`) |
+| Identify | `/starbitrage/identify` | Announces `starbitrage/0.10.0` agent version and listen addresses (`cache_size = 0`, `push_listen_addr_updates = true`) |
 | Kademlia | `/starbitrage/kad` | Peer routing and discovery; isolated from the public IPFS DHT (`Public`/`Dns` non-relayed addresses only) |
-| Handshake | `/starbitrage/handshake` | Unified protocol `1.0.0` version and reachability negotiation |
+| Handshake | `/starbitrage/handshake` | Unified protocol `1.1.0` (floor `1.0.0`) version and reachability negotiation |
 | Reachability | `/starbitrage/reachability` | Post-handshake async dial-back verdict delivery (`ReachabilityNotice` → `ReachabilityAck`) |
 | Announce | `/starbitrage/announce` | Post-handshake signed peer presence gossip (per-recipient scoped, ≥ 45 ms per-target paced) |
 | Entropy | `/starbitrage/genesis/entropy` | Commit-reveal-verify genesis entropy exchange (supports on-demand `/p2p-circuit` dials) |
+| Galaxy | `/starbitrage/galaxy` | Paginated galaxy-map catalog sync (12 systems/page) and 1-hop verified ceremony gossip (`v0.10.0`, `#16`) |
+| System Probe | `/starbitrage/system` | Peer-routed signed clock & liveness probe (`starbitrage/system_clock`, local / direct / 1-hop forwarded; `v0.10.0`, `#16`) |
 | App Keep-Alive | `/starbitrage/keepalive` | Application `Ping`/`Pong` liveness & RTT sensor on standing connections (default 20 s / 100 s) |
 | Disconnect | `/starbitrage/disconnect` | Explicit disconnect notices (`CAP_PRUNED`, `ROTATION_EVICTED`) |
 | Ping | (libp2p built-in) | Transport RTT trace & 3-strike half-open connection closer — does **not** keep connections alive |
 
-**Version Compatibility & Reachability (Unified Wire Protocol `1.0.0`):**
+**Version Compatibility & Reachability (Unified Wire Protocol `1.1.0`, floor `1.0.0`):**
 
-> **Updated for issue #112 (v0.9.0 — unified `1.0.0` versionless `/starbitrage/*` wire suite).**
-> All eight `/starbitrage/*` libp2p stream protocol IDs are versionless; compatibility is
-> negotiated once via `protocol::handshake_compatible()` (using `strict_semver()`) on
-> `HandshakePayload.protocol_version` (`PROTOCOL_VERSION = "1.0.0"`,
-> `MIN_PROTOCOL_VERSION = "1.0.0"`), not `software_version`.
+> **Updated for issue #16 (v0.10.0 — minor bump from `1.0.0` to `1.1.0` over 10 versionless `/starbitrage/*` streams).**
+> All ten `/starbitrage/*` libp2p stream protocol IDs are versionless (`src/daemon/protocol.rs` defines 7 constants,
+> `transport.rs` registers `/starbitrage/identify` and `/starbitrage/kad`, `keepalive.rs` defines `/starbitrage/disconnect`).
+> Compatibility is negotiated once via `protocol::handshake_compatible()` (using `strict_semver()`) on
+> `HandshakePayload.protocol_version` (`PROTOCOL_VERSION = "1.1.0"`,
+> `MIN_PROTOCOL_VERSION = "1.0.0"`), not `software_version`. Outbound `/starbitrage/galaxy` and
+> `/starbitrage/system` streams are capability-gated per peer (`supports_galaxy_v1_1`) so `v0.10.0` and `v0.9.x` interoperate.
 
 Two nodes are compatible when both `protocol_version` strings parse strictly as canonical `major.minor.patch` semver, their major versions match, `is_compatible()` holds (`their_minor + 2 >= my_minor`, so `1.0.0` is forward-compatible with `1.2.0`), and each peer meets the other's declared `min_compatible` floor. Cross-major peers (`3.0.0` / `2.0.0`) receive `Reject(UPGRADE_REQUIRED, "1.0.0")` and disconnect after `ResponseSent` flushes the rejection, while pre-`0.9.0` legacy stream IDs fail multistream-select negotiation outright. Compatible peers are promoted out of `PreHandshakePeers` (#102) into `PeerManager` at the capacity gate, record `PeerReachability::Direct` on outbound direct-TCP dials (#117), and settle inbound reachability either inline (`OutboundOnly` → `UnreachablePromptRelay`) or via a 2-attempt observed-IP dial-back + `/starbitrage/reachability` notice. See `ARCH_DAEMON.md` §2.7 and §6 for details.
 
@@ -107,9 +112,9 @@ See [`ARCH_DAEMON.md` §5](ARCH_DAEMON.md#5-peer-reputation-signed-identity--enc
 - **Genesis re-attestation** (`src/storage/attestation.rs`): unreachable genesis-certificate owners get `re_attest_timeout_secs` (default 7 days) to re-attest before the certificate is marked `unverified-stale` — marked rows are never deleted and can clear back to verified in place.
 - **Dynamic `max_peers` + capacity controller** (`src/daemon/bandwidth.rs`, `src/daemon/peers.rs`, issues #89 U6, #96): `max_peers` in config is now a static ceiling only; the live cap is derived by the `CapacityController` — a hard ceiling from `budget_mbps` when configured, or periodic probing (persisted to `<data_dir>/capacity.json`) when not — and `prune_to_cap()` disconnects surplus peers **only when over the live cap**, pruning ordinary peers first, then auto-favored, then user favorites, respecting `rotating_slots` and `active_defer_secs`. The derived cap can never fall below the floor `min(max_peers, max(10, rotating_slots + 1))` (new optional override: `capacity_min_peers`), and cold-starts at `max(min(max_peers, 50), floor)` when no `capacity.json` exists. Congestion is detected once per `capacity_health_window_secs` (default 30, new key) from timeouts and keep-alive RTT inflation only — ordinary dial failures and self-inflicted `ResponseOmission`s (`RateLimitedProtocol::{Announce, Handshake, AppKeepalive}` — #93, #96, #122, alongside solicited keep-alive `Pong` exemption from inbound rate limiting) never count, and at most one ceiling-lowering step happens per window. The ceiling recovers by probing upward on both the budgeted and unbudgeted paths. A persisted v1 `capacity.json` has its ceiling dropped and its level floored in memory on every load; the file is rewritten as v2 only on the controller's next save. See `ARCH_DAEMON.md` §5.5 for the full mechanism.
 - **Scope-matched address filtering** (`src/daemon/addr_filter.rs`, issues #96, #111, #113): addresses learned from remote peers are classified by `AddrScope`. Loopback, unspecified, link-local, and multicast addresses are never stored or gossiped; `Private`/CGNAT/ULA/Docker addresses — including RFC 2544 benchmarking space `198.18.0.0/15` (#113) — are stored and gossiped **only** over `Private`-scoped LAN connections (stripped on public nodes and public-relayed links), while RFC 5737 documentation blocks remain `Public`, and Kademlia accepts only non-relayed `Public`/`Dns` addresses. `identify::Config` sets `with_cache_size(0)` to close libp2p-identify's unfiltered cache backdoor. See `ARCH_DAEMON.md` §2.5a.
-- **SQLite schema migrations** (`src/storage/migrate.rs`): versioned, transactional, `user_version`-tracked migrations with a pre-migration online backup (`{db}.pre-v{N}`) via rusqlite's backup API. Distinct from the pre-existing TOML config migration (`src/daemon/migration.rs`). Current schema version is **6** (v5→v6 added the `sighting_ledger` table, issue #92).
+- **SQLite schema migrations** (`src/storage/migrate.rs`): versioned, transactional, `user_version`-tracked migrations with a pre-migration online backup (`{db}.pre-v{N}`) via rusqlite's backup API. Distinct from the pre-existing TOML config migration (`src/daemon/migration.rs`). Current schema version is **7** (v5→v6 added the `sighting_ledger` table, issue #92; v6→v7 added the `discovered_systems` galaxy-map catalog + indexes, issue #16).
 - **Encrypted node keystore** (`src/daemon/keystore.rs`, `src/daemon/passphrase.rs`): `node_keyfile.json` is Argon2id (64 MiB, t=3, p=4) + XChaCha20-Poly1305 encrypted (preserving existing `PeerId`s across `v0.8.0 → v0.9.x`, #112 A2); `sbd` requires a passphrase (systemd credential, `STARBITRAGE_KEYSTORE_PASSPHRASE_FILE`, `STARBITRAGE_KEYSTORE_PASSPHRASE`, or TTY prompt, with silent `observable_passphrase_file()` permission probing) unless `--master-secret` / `STARBITRAGE_MASTER_SECRET` (#124) is used (#120 3A: legacy spellings are never consulted). The species keyfile described in SPEC §7.10 is not yet implemented.
-- **Unified wire protocol 1.0.0 hard cutover (v0.9.0 / issue #112)**: all `/starbitrage/*` stream IDs are versionless and `PROTOCOL_VERSION`/`MIN_PROTOCOL_VERSION` are both pinned to `"1.0.0"` (superseding 0.8.0's `"3.0.0"` and 0.6.0–0.7.1's `"2.0.0"`); cross-major peers receive `Reject(UPGRADE_REQUIRED, "1.0.0")`. All nodes must upgrade together.
+- **Unified wire protocol (1.0.0 hard cutover at v0.9.0 / issue #112; minor bump to `"1.1.0"` at v0.10.0 / issue #16 with `MIN_PROTOCOL_VERSION` staying `"1.0.0"`)**: all `/starbitrage/*` stream IDs are versionless (superseding 0.8.0's `"3.0.0"` and 0.6.0–0.7.1's `"2.0.0"`); cross-major peers receive `Reject(UPGRADE_REQUIRED, "1.0.0")`. All nodes must upgrade together.
 
 ### High-Capacity / Galactic Center Configuration (Issue #89)
 
@@ -139,7 +144,7 @@ Regular nodes dial the hardcoded Galactic Center address at `starbitrage.roguesi
 
 ### Configuration System
 
-`sbd` loads `~/.starbitrage/config.toml` on startup. Every top-level TOML section (`[daemon]`, `[node]`, `[api]`, `[network]`, `[reputation]`) carries struct-level `#[serde(default)]` (Fix S1A, #119), so partial sections inherit `Default` per omitted key. A forward-migration (`src/daemon/migration.rs`) runs immediately after load to backfill any new options added since the last version (preserving comments, existing values, and key ordering). If no config exists, a complete commented default is generated on first run. When migration inserts new keys, a backup (`config.toml.pre-<version>`) is created before the file is modified.
+`sbd` loads `~/.starbitrage/config.toml` on startup. All six top-level TOML sections (`[daemon]`, `[node]`, `[api]`, `[network]`, `[reputation]`, `[web]`) carry struct-level `#[serde(default)]` (Fix S1A, #119; `[web]` added in #16), so partial sections inherit `Default` per omitted key. A forward-migration (`src/daemon/migration.rs`) runs immediately after load to backfill any new options added since the last version (53 optional keys on a minimal config: 33 `[network]` + 3 `[web]` + 17 `[reputation]`; preserving comments, existing values, and key ordering). If no config exists, a complete commented default is generated on first run. When migration inserts new keys, a backup (`config.toml.pre-<version>`) is created before the file is modified.
 
 Full config field reference is in [`ARCH_DAEMON.md`](ARCH_DAEMON.md#23-configuration-system-srcdaemonconfigrs).
 
@@ -288,7 +293,9 @@ starbitrage/
 │   │   ├── reputation.rs  — Peer reputation/promotion engine + [reputation] tunables (Issue #79)
 │   │   ├── bandwidth.rs   — CapacityController, dynamic max_peers cap, congestion probing (Issues #85, #89, #96)
 │   │   ├── handshake.rs   — Handshake, Announce, and Reachability (/starbitrage/reachability) codecs
-│   │   ├── protocol.rs    — Unified protocol 1.0.0 wire types, reachability payloads, framing, signed Announce (#112)
+│   │   ├── protocol.rs    — Unified protocol 1.1.0 wire types, reachability payloads, framing, signed Announce (#112, #16)
+│   │   ├── galaxy.rs     — Galaxy map: system ids, announcements, /starbitrage/{galaxy,system} verification + persistence (#16)
+│   │   ├── web.rs        — Read-only HTTP + WS visualizer server (axum 0.8) (#16)
 │   │   ├── keepalive.rs   — Per-ConnectionId standing vs. relayed keep-alive + AppKeepAlive/Disconnect codecs (#107)
 │   │   └── entropy.rs     — Network entropy exchange & genesis certificates (Phase 4)
 │   ├── genesis/          — Star system genesis engine
@@ -297,17 +304,19 @@ starbitrage/
 │   ├── scoring/          — Habitability + resource scoring
 │   ├── naming/           — Star/planet naming
 │   ├── storage/          — SQLite storage layer
-│   │   ├── migrate.rs        — Schema migrations + online backup via PRAGMA user_version (Issue #83)
+│   │   ├── migrate.rs        — Schema migrations v0..v7 (`discovered_systems`) + online backup via PRAGMA user_version (Issues #83, #92, #16)
 │   │   ├── attestation.rs    — Genesis certificate re-attestation / stale marking (Issues #80, #112)
 │   │   └── rotation_store.rs — Key rotation record persistence (`key_rotations.json`, Issue #80)
 │   └── display/          — Output formatting
 ├── sb/                   — `sb` game CLI workspace member
 ├── examples/             — Standalone examples (`find_galactic_center`, `seed_system`)
 ├── tests/                — Rust & shell integration tests
+├── web/                  — Zero-bundler Star System Visualizer UI (`index.html`, `styles.css`, `math.js`, `app.js`, `favicon.svg`) (#16)
 ├── design_specs/         — Formal design documents
 ├── ARCH_DAEMON.md        — Detailed daemon architecture
 ├── CHANGELOG.md          — Release history
 ├── CONTRIBUTING.md       — Inbound (MIT OR Apache-2.0) & outbound licensing guide
+├── DESIGN.md             — Deep-Space Observatory design system tokens (#16)
 ├── DEVELOPMENT.md        — This file
 ├── INSTALL.md            — Detailed installation & packaging guide
 ├── LICENSE               — PolyForm Noncommercial License 1.0.0

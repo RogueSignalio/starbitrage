@@ -1,8 +1,9 @@
 use anyhow::{Context, Result as AnyhowResult};
 use rusqlite::{Connection, Result as SqlResult, params};
-use crate::genesis::{System, Planet, Moon, BodyType, GalacticPosition};
+use crate::genesis::{System, Planet, Moon, BodyType};
 use crate::genesis::star::parse_star;
 use crate::genesis::planet::{parse_planet};
+use crate::genesis::coordinates::derive_galactic_position;
 use crate::genesis::moon::{SubOrbitalBodyType, parse_moon};
 use crate::physics::ElementPresence;
 use std::path::{Path, PathBuf};
@@ -676,14 +677,20 @@ pub fn load_system(conn: &Connection, name: &str) -> SqlResult<Option<System>> {
         ))
     });
 
-    let (system_id, name, star_genome, entropy_pool, node_pubkey, nonce, _spectral, _orbital_slots, _metallicity, x, y, z) = match system_row {
+    let (system_id, name, star_genome, entropy_pool, node_pubkey, nonce, _spectral, _orbital_slots, _metallicity, _x, _y, _z) = match system_row {
         Ok(r) => r,
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
         Err(e) => return Err(e),
     };
 
     let star = parse_star(&star_genome);
-    let position = GalacticPosition { x, y, z, arm_index: 0, radius: 0.0 };
+    // GalacticPosition is a pure function of (star_genome, node_pubkey)
+    // (STAR_SYSTEM_GENOME.md §10.1), so re-derive it rather than rebuilding
+    // from the x/y/z columns alone — the previous stub zeroed arm_index and
+    // radius on every reload, losing fields no column stores.  The stored
+    // x/y/z remain for status-filtered queries; the re-derived values are
+    // bit-identical (store_system_with_status wrote derived values).
+    let position = derive_galactic_position(&star_genome, &node_pubkey);
 
     // Load planets
     let mut planets = Vec::new();
@@ -726,10 +733,25 @@ pub fn load_system(conn: &Connection, name: &str) -> SqlResult<Option<System>> {
         for row in moon_rows {
             let (moon_idx, raw_genome, mass_earth, surface_temp_avg) = row?;
             let parsed_moon = parse_moon(&raw_genome, moon_idx, &parsed_planet.elements, parsed_planet.surface_temp_avg);
+            // SE Run #1692, Step 2 Subtlety 1 / TC-016-008: preserve the
+            // RingSegment-vs-Moon classification EXACTLY as parse_planet's
+            // max_rings rule determined it.  The `moons` table has no
+            // body_type column, and the old hardcode here erased every
+            // reloaded ring segment into a plain moon.  The authoritative
+            // classification is recomputed by parse_planet from the same
+            // genomes (raw_genome), so match by orbital_index; the Moon
+            // fallback only covers rows that no longer derive from this
+            // planet (corrupt/foreign data) where no ring rule exists.
+            let body_type = parsed_planet
+                .moons
+                .iter()
+                .find(|m| m.orbital_index == moon_idx)
+                .map(|m| m.body_type)
+                .unwrap_or(SubOrbitalBodyType::Moon);
             moons.push(Moon {
                 raw_genome,
                 orbital_index: moon_idx,
-                body_type: SubOrbitalBodyType::Moon,
+                body_type,
                 mass_earth,
                 radius_earth: parsed_moon.radius_earth,
                 surface_gravity: parsed_moon.surface_gravity,
@@ -1128,5 +1150,130 @@ pub fn load_entropy_contribution(
         Ok(pair) => Ok(Some(pair)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+// =============================================================================
+// SE Run #1692, Chunk 1 (issue #16 / AC3, AC6) — TC-016-008
+// =============================================================================
+
+#[cfg(test)]
+mod tc_16_reload_tests {
+    use super::{init_db, load_system, store_system};
+    use crate::crypto::{shake256, test_pubkey, TEST_NONCE};
+    use crate::genesis::moon::SubOrbitalBodyType;
+    use crate::genesis::planet::BodyType;
+    use crate::genesis::{generate_system_from_inputs, reconstruct_system_from_genome};
+    use crate::naming::generate_derivative_names;
+    use crate::scoring::score_system;
+    use tempfile::TempDir;
+
+    /// TC-016-008 — `storage::load_system` `RingSegment` reload fix &
+    /// pure genome reconstruction bit-for-bit parity
+    /// (`sys_orig == sys_db == sys_pure` on every reconstructed body).
+    #[test]
+    fn tc_016_008_ringsegment_reload_and_pure_reconstruction_parity() {
+        // Seed derivation: SHAKE256("tc-16-008-pool-29", 640) with the
+        // standard test pubkey/nonce was selected by a deterministic scan
+        // over pool labels for a system carrying >= 1 RingSegment AND
+        // >= 1 Moon on the same planet plus >= 1 AsteroidBelt (F-type
+        // star, 6 orbital slots). The scan is pure, so this fixture is
+        // stable for as long as the genesis formulas are.
+        let pool = shake256(b"tc-16-008-pool-29", 640);
+        let pubkey = test_pubkey();
+        let sys_orig = generate_system_from_inputs("Ringhaven", &pool, &pubkey, TEST_NONCE);
+
+        // --- Preconditions (TC-016-008): the fixture must actually exercise
+        // both sub-orbital body types and a belt. ---
+        let sub_bodies: Vec<SubOrbitalBodyType> = sys_orig
+            .planets
+            .iter()
+            .flat_map(|p| p.moons.iter().map(|m| m.body_type))
+            .collect();
+        let ring_count = sub_bodies.iter().filter(|t| **t == SubOrbitalBodyType::RingSegment).count();
+        let moon_count = sub_bodies.iter().filter(|t| **t == SubOrbitalBodyType::Moon).count();
+        let belt_count = sys_orig
+            .planets
+            .iter()
+            .filter(|p| p.body_type == BodyType::AsteroidBelt)
+            .count();
+        assert!(ring_count >= 1, "fixture must contain >= 1 RingSegment");
+        assert!(moon_count >= 1, "fixture must contain >= 1 Moon");
+        assert!(belt_count >= 1, "fixture must contain >= 1 AsteroidBelt");
+
+        // --- Step 2: save + reload through SQLite. ---
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("tc_16_008.db");
+        let conn = init_db(db_path.to_str().unwrap()).unwrap();
+        store_system(&conn, &sys_orig).unwrap();
+        let sys_db = load_system(&conn, "Ringhaven")
+            .unwrap()
+            .expect("stored system must reload");
+
+        // Kill-check for the pre-fix bug: the reloaded system must still
+        // carry >= 1 RingSegment (the old hardcoded
+        // `body_type: SubOrbitalBodyType::Moon` at the moon-construction
+        // site erased every ring segment on reload and fails right here).
+        let db_rings = sys_db
+            .planets
+            .iter()
+            .flat_map(|p| p.moons.iter())
+            .filter(|m| m.body_type == SubOrbitalBodyType::RingSegment)
+            .count();
+        assert_eq!(db_rings, ring_count, "reload must preserve RingSegment classification");
+
+        // --- Step 3: pure reconstruction from (star_genome, genesis_pubkey). ---
+        let sys_pure = reconstruct_system_from_genome(
+            "Ringhaven",
+            &sys_orig.star.raw_genome,
+            &pubkey,
+        )
+        .expect("genome reconstruction succeeds");
+
+        // --- Step 4: full parity. ---
+        // sys_orig == sys_db — bit-for-bit on the whole System: star fields,
+        // galactic coordinates (arm_index + radius included, via the
+        // position re-derivation), every planet's body_type (max_belts cap
+        // included), every sub-orbital body_type, orbital parameters,
+        // 160/54 element arrays, plus the genesis inputs themselves.
+        assert_eq!(sys_orig.name, sys_db.name);
+        assert_eq!(sys_orig.star, sys_db.star, "star must round-trip");
+        assert_eq!(sys_orig.position, sys_db.position, "galactic coordinates must round-trip");
+        assert_eq!(sys_orig.planets, sys_db.planets, "planets (moons, rings, elements) must round-trip");
+        assert_eq!(sys_orig.node_pubkey, sys_db.node_pubkey);
+        assert_eq!(sys_orig.entropy_pool, sys_db.entropy_pool);
+        assert_eq!(sys_orig.nonce, sys_db.nonce);
+
+        // sys_pure == sys_orig on every genome-determined field. The ONLY
+        // exclusions are `entropy_pool`/`nonce` — genesis INPUTS (§2.1)
+        // that are not recoverable from (star_genome, genesis_pubkey) and
+        // are deliberately empty in a pure reconstruction.
+        assert_eq!(sys_pure.star, sys_orig.star, "reconstructed star must match");
+        assert_eq!(sys_pure.position, sys_orig.position, "reconstructed coordinates must match");
+        assert_eq!(sys_pure.planets, sys_orig.planets, "reconstructed planets/moons/rings must match");
+        assert_eq!(sys_pure.node_pubkey, sys_orig.node_pubkey);
+        assert!(sys_pure.entropy_pool.is_empty(), "pure reconstruction has no entropy pool");
+        assert!(sys_pure.nonce.is_empty(), "pure reconstruction has no nonce");
+
+        // Scores and derivative names are pure functions of the bodies —
+        // all three systems must score and name identically.
+        let s_orig = score_system(&sys_orig);
+        let s_db = score_system(&sys_db);
+        let s_pure = score_system(&sys_pure);
+        assert_eq!(
+            (s_orig.habitability, s_orig.resources, s_orig.strategic, s_orig.overall, s_orig.label),
+            (s_db.habitability, s_db.resources, s_db.strategic, s_db.overall, s_db.label),
+            "reloaded system must score identically"
+        );
+        assert_eq!(
+            (s_orig.habitability, s_orig.resources, s_orig.strategic, s_orig.overall, s_orig.label),
+            (s_pure.habitability, s_pure.resources, s_pure.strategic, s_pure.overall, s_pure.label),
+            "reconstructed system must score identically"
+        );
+        let n_orig = generate_derivative_names("Ringhaven", &sys_orig, None, None);
+        let n_db = generate_derivative_names("Ringhaven", &sys_db, None, None);
+        let n_pure = generate_derivative_names("Ringhaven", &sys_pure, None, None);
+        assert_eq!(n_orig, n_db, "reloaded system must name identically");
+        assert_eq!(n_orig, n_pure, "reconstructed system must name identically");
     }
 }

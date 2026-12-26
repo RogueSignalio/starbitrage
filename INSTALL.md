@@ -29,7 +29,7 @@ toolchain and `make`.
 - **`make`** — a hard prerequisite of the installer (#103); on Debian/Ubuntu
   install it with `sudo apt install make`.
 - **A POSIX shell** — `bash` is used directly
-- **`git`** — to clone the repo
+- **`git`** — to clone the repo (optional if installing from a release tarball)
 
 ---
 
@@ -68,6 +68,40 @@ and `STARBITRAGE_*` configuration (removing `sbd.service` and
 migrations are performed).
 
 For manual or packager workflows, see the sections below.
+
+### Git-Free Release Tarball (hosts with Git < 2.42)
+
+The repository uses Git `object-format=sha256`, which Git < 2.42 cannot
+clone.  Install from the release tarball instead — no Git required:
+
+```bash
+curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz | tar -xz
+cd starbitrage-0.10.0
+./install.sh -y
+```
+
+### Star System Visualizer
+
+The daemon ships a built-in, strictly read-only HTTP + WebSocket star system
+visualizer (see `DESIGN.md` for the design system).  It is disabled by
+default:
+
+```toml
+[web]
+enabled = false                  # zero HTTP sockets unless enabled
+listen_addr = "127.0.0.1:8080"  # bind address (port 0 = OS-assigned)
+cors_origins = []                # [] = same-origin; ["*"]; or explicit origins
+```
+
+```bash
+sbd --web                        # enable with the configured address
+sbd --web-listen 127.0.0.1:8080  # override the bind address (implies --web)
+```
+
+Open `http://127.0.0.1:8080/` in a browser.  For standalone `web/`
+deployments served from another origin, set `cors_origins` to the viewer
+origin and load the UI with `?backend=https://<daemon-host>` (only
+`http`/`https` schemes are accepted).
 
 ---
 
@@ -119,16 +153,16 @@ For manual or packager workflows, see the sections below.
     in `[network]` so Circuit Relay v2 reservations advertise a dialable
     external address.
 
-    **Upgrading to `0.9.2` (from `0.9.1`, `0.9.0`, or `0.8.0`):**
-    - **From `0.9.1`/`0.9.0`:** `0.9.2` is a wire-compatible cutover release —
-      `PROTOCOL_VERSION` stays `1.0.0` over the versionless `/starbitrage/*`
-      streams (`0.9.2`, `0.9.1`, and `0.9.0` nodes interoperate), the
-      bootstrap Galactic Center moves to `starbitrage.roguesignal.io` with
-      the same PeerId (#120), existing `0.9.x` `peers.json` files load
-      unchanged (`last_connection_type` defaults to
-      `null` until observed, #125; address-less `PeerInfo` rows survive
-      startup pruning with preserved metadata, #108), and `./install.sh`
-      upgrades in place without touching existing user data.
+    **Upgrading to `0.10.0` (from `0.9.x` or `0.8.0`):**
+    - **From `0.9.x` (`0.9.0`–`0.9.2`):** `0.10.0` is wire-compatible with
+      `0.9.x` — `PROTOCOL_VERSION` minor-bumps from `1.0.0` to `1.1.0` (adding
+      `/starbitrage/galaxy` and `/starbitrage/system`, capability-gated per
+      peer) while `MIN_PROTOCOL_VERSION` stays `1.0.0`. SQLite performs an
+      additive `v6 → v7` migration creating `discovered_systems` (with an
+      automatic `.pre-v6` online backup), config migration backfills the
+      opt-in `[web]` section (`enabled = false`, `50 → 53` keys), and
+      existing `peers.json` and encrypted `node_keyfile.json` files load
+      unchanged. `./install.sh` upgrades in place without touching user data.
     - **From `0.8.0`:** `0.9.0+` introduced the Starbitrage rebrand: the
       license moved to PolyForm-Noncommercial-1.0.0, all binaries/paths/env
       variables were renamed (`sbd`, `~/.starbitrage`, `starbitrage.db`,
@@ -140,7 +174,7 @@ For manual or packager workflows, see the sections below.
       `node_keyfile.json` files load unchanged and preserve existing `PeerId`s),
       multi-IP/DNS relay circuit matching was hardened (#116), and
       `198.18.0.0/15` is filtered as private (`AddrScope::Private`, #113). Note
-      that `v0.9.2` recognizes `STARBITRAGE_*` environment variables
+      that `v0.9.0+` (including `v0.10.0`) recognizes `STARBITRAGE_*` environment variables
       exclusively (no deprecated legacy shims) and `./install.sh` performs no
       automatic pre-`0.9.0` directory or service migration.
 

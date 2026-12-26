@@ -2,21 +2,22 @@
 
 *Design document for all interfaces in the Starbitrage game system*
 
-**Version:** 0.9 (updated for implemented v0.9.2 — Issue #120 clean-slate public cutover: Galactic Center `starbitrage.roguesignal.io` (same PeerId) + public repo `RogueSignalio/starbitrage`, #128 deterministic keepalive re-seed; v0.9.1 polish: #125 last_connection_type & null disconnected connection_type, #108 startup prune peer retention; #112 Starbitrage rebrand & unified protocol 1.0.0, #119 data-dir PID default, #116/#117 NAT & relay fixes)
-**Last Updated:** 2026-12-23
+**Version:** 0.10 (updated for implemented v0.10.0 — Issue #16 Star System Visualizer: read-only [web] HTTP+WS server, wire 1.1.0 minor bump with 1.0.0 floor, SQLite schema v7 discovered_systems; prior: v0.9.2 — Issue #120 clean-slate public cutover: Galactic Center `starbitrage.roguesignal.io` (same PeerId) + public repo `RogueSignalio/starbitrage`, #128 deterministic keepalive re-seed; v0.9.1 polish: #125 last_connection_type & null disconnected connection_type, #108 startup prune peer retention; #112 Starbitrage rebrand & unified protocol 1.0.0, #119 data-dir PID default, #116/#117 NAT & relay fixes)
+**Last Updated:** 2026-12-26
 
 ---
 
 ## 1. Overview
 
-The game daemon (`sbd`) exposes exactly two network interfaces:
+The game daemon (`sbd`) exposes two core interfaces plus an opt-in read-only visualizer surface (added in v0.10.0, Issue #16):
 
 | Interface | Audience | Purpose |
 |---|---|---|
 | **JSON-RPC API** | Local Admin (`sbadmin`) / Game Clients (`sb`) | Node management and game actions via Unix socket |
 | **P2P Network** | Other game nodes | Inter-system communication, galaxy state propagation |
+| **Visualizer HTTP + WS (`[web]`, opt-in)** | Read-only browser observatory | Built-in Star System Visualizer (`GET /`, `/api/v1/*`, `/ws/v1/events`); disabled by default |
 
-The daemon is fully headless — it has no user-facing UI. Node-level setup and gameplay are performed by the `sb` CLI client, which connects via the API. Node administration is handled by `sbadmin`, which also connects via the API (Unix socket) but uses administrative namespaces.
+The daemon is headless by default — node-level setup and gameplay are performed by the `sb` CLI client (via the Unix-socket API), and node administration is handled by `sbadmin` (via the same Unix socket). When `[web] enabled = true` (or `sbd --web` / `--web-listen <ADDR:PORT>`), `sbd` also serves the strictly read-only Star System Visualizer (see §5.6 and `DESIGN.md`).
 
 **API protocol:** JSON-RPC 2.0, version-prefixed paths (`/v1.0/`). No REST, no GraphQL.
 
@@ -252,6 +253,11 @@ max_pending_pre_handshake = 32     # Max simultaneous pre-handshake inbound conn
 keepalive_interval_secs = 20       # NAT-safe 20 s app keep-alive Ping on standing links (issue #111; was 60 before 0.8.0)
 idle_close_threshold_secs = 100    # 5 missed 20 s Pongs = 100 s before closing stuck standing links (issue #111; was 300)
 
+[web]                              # Opt-in read-only Star System Visualizer (implemented in v0.10.0, issue #16)
+enabled = false                    # Zero HTTP listener sockets unless enabled (or --web / --web-listen)
+listen_addr = "127.0.0.1:8080"     # TCP ip:port bind address (port 0 = OS-assigned ephemeral)
+cors_origins = []                  # [] = same-origin only; ["*"] or explicit http(s):// origins
+
 [ntp]
 external_servers = ["pool.ntp.org"]
 serve_to_peers = true
@@ -381,6 +387,21 @@ The daemon validates that the species pubkey was derived from this node's key. F
 | Player (Unix socket) | Unlimited | Trusted local |
 | Player (TCP/WS) | 50 req/sec | Per connection |
 | Read-only | 20 req/sec | Per connection |
+
+### 5.6 Read-Only Star System Visualizer (HTTP + WebSocket, Implemented in v0.10.0 — Issue #16)
+
+Alongside the planned JSON-RPC 2.0 gameplay API above, `v0.10.0` ships a built-in, strictly read-only `axum 0.8` HTTP + WebSocket visualizer (`src/daemon/web.rs`). It is **disabled by default** (`[web] enabled = false`) and enabled via config or `sbd --web` / `sbd --web-listen <ADDR:PORT>`.
+
+- **Methods:** `GET` only (`OPTIONS` preflight routes are registered only when `cors_origins` is non-empty); all mutating methods return `405 Method Not Allowed`.
+- **Routes:**
+  - `GET /` (plus `/styles.css`, `/app.js`, `/math.js`, `/favicon.svg`, `/assets/{file}`) — embedded zero-bundler `web/` UI (`include_bytes!`, Deep-Space Observatory design system in `DESIGN.md`)
+  - `GET /api/v1/meta` — daemon version and galaxy geometry constants
+  - `GET /api/v1/galaxy` — `{ server_unix_ms, systems: [...] }` galaxy catalog projection
+  - `GET /api/v1/systems/{system_id}` — strict 32-hex system lookup
+  - `GET /api/v1/systems/{system_id}/clock` — on-demand signed clock & liveness probe over `/starbitrage/system` (5 s per-system coalescing window)
+  - `GET /ws/v1/events` — WebSocket event stream (`welcome` frame, coalesced `watch_system` subscriptions with shared 30 s periodic probes, 16 KiB inbound frame cap)
+- **Security boundary:** Zero access to node keys, keystore passphrases, or admin RPCs. Peer IDs, IP multiaddrs, relay counts, and peer-capacity metrics are never serialized in `/api/v1/*` or `/ws/v1/events` payloads.
+- **Standalone `web/` portability:** When hosted from a separate origin, add that origin to `[web] cors_origins` and open the UI with `?backend=https://<daemon-host>` (only `http`/`https` schemes are accepted; otherwise it falls back to same-origin).
 
 ---
 
@@ -531,13 +552,13 @@ sbadmin network peers --json --pretty    # Pretty-printed JSON
 | Backup | Archives `~/.starbitrage/` data directory |
 | Logs | `journalctl` wrapper |
 
-**`node.status` response schema (implemented as of v0.9.2):**
+**`node.status` response schema (implemented as of v0.10.0):**
 ```json
 {
   "peer_id": "12D3KooW...",
   "peer_count": 3,
-  "version": "0.9.2",
-  "protocol_version": "1.0.0",
+  "version": "0.10.0",
+  "protocol_version": "1.1.0",
   "nat_status": "Private",
   "reachability": "outbound-only",
   "relay_reservations": 1,
@@ -548,9 +569,9 @@ sbadmin network peers --json --pretty    # Pretty-printed JSON
   "pending_pre_handshake": 0
 }
 ```
-`mode` was removed in issue #89 (U2). `nat_status` is `"unknown"`, `"Public(<addr>)"`, or `"Private"` (Issue #47). `reachability` (`"unknown"` | `"direct"` | `"hole-punched"` | `"outbound-only"`), `relay_reservations_max`, `active_relay_addrs` (maintaining parity across multi-IP/DNS relays, #116), and `pending_pre_handshake` (#102 pre-handshake staging depth) were added in Issues #111 and #102; `protocol_version` moved to the unified `"1.0.0"` `/starbitrage/*` suite in v0.9.0 (#112 A4, unchanged through v0.9.2).
+`mode` was removed in issue #89 (U2). `nat_status` is `"unknown"`, `"Public(<addr>)"`, or `"Private"` (Issue #47). `reachability` (`"unknown"` | `"direct"` | `"hole-punched"` | `"outbound-only"`), `relay_reservations_max`, `active_relay_addrs` (maintaining parity across multi-IP/DNS relays, #116), and `pending_pre_handshake` (#102 pre-handshake staging depth) were added in Issues #111 and #102; `protocol_version` moved to the unified `"1.0.0"` `/starbitrage/*` suite in v0.9.0 (#112 A4) and minor-bumped to `"1.1.0"` in v0.10.0 (#16, `MIN_PROTOCOL_VERSION = "1.0.0"`, adding `/starbitrage/galaxy` and `/starbitrage/system`).
 
-**`node.peers` response schema (implemented as of v0.9.2):**
+**`node.peers` response schema (implemented as of v0.10.0; schema unchanged since v0.9.1):**
 ```json
 [
   {
@@ -708,8 +729,8 @@ No authentication needed for read-only methods. Fallow nodes serve only these en
 # Daemon
 jsonrpc-core = "18"           # JSON-RPC 2.0 protocol
 tokio = { version = "1", features = ["full"] }
-axum = "0.7"                  # HTTP/WebSocket server
-libp2p = "0.53"               # P2P networking
+axum = "0.8"                  # HTTP/WebSocket server (Cargo.toml authoritative)
+libp2p = "0.56"               # P2P networking (Cargo.toml authoritative)
 rustls = "0.23"               # TLS for internet-exposed API
 
 # CLIs (sbadmin + sb, ship with daemon)
@@ -827,14 +848,15 @@ For local play (operator is the player), `sb` reads the species key from `~/.sta
 | P2P Network | ✓ | libp2p (node-to-node only) |
 | `sbadmin` CLI | ✓ | OS-level (systemd, config files, state) |
 | `sb` Gameplay CLI | ✓ | API client (required for setup, same API as third-party clients) |
-| Web UI | ✗ (third-party) | → API (WebSocket) |
+| Star System Visualizer (`web/`) | ✓ (opt-in, read-only) | `[web]` HTTP + WS (`GET /api/v1/*`, `/ws/v1/events`) or standalone `?backend=` |
+| Interactive Gameplay Web UI | ✗ (third-party) | → API (WebSocket) |
 | Mobile App | ✗ (third-party) | → API (WebSocket) |
 | Desktop GUI | ✗ (third-party) | → API (WebSocket) |
 | Bots/Tools | ✗ (third-party) | → API (TCP) |
 
 **The daemon ships with: the game engine, the API, the P2P layer, `sbadmin`, and `sb`.**
 
-The daemon is fully headless — no UI of any kind. `sb` provides the player-facing interface and is the only way to perform initial node setup (requires local Unix socket access). After setup, any API client can be used for gameplay.
+The daemon is headless by default; the optional built-in Star System Visualizer (`[web]`, `sbd --web` / `--web-listen`) provides a strictly read-only browser observatory without exposing any admin or key surfaces. `sb` provides the player-facing CLI interface and is the only way to perform initial node setup (requires local Unix socket access). After setup, any API client can be used for gameplay.
 
 - **Homestar nodes** host a native species that plays the game through the API.
 - **Fallow nodes** have no native species and serve read-only data for the galaxy.

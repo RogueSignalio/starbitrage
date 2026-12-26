@@ -92,6 +92,17 @@ config, keyfile, peers, database — is preserved):
 ./install.sh -y --uninstall
 ```
 
+### Option C — Git-Free Release Tarball (hosts with Git < 2.42)
+
+The repository uses Git `object-format=sha256`, which Git < 2.42 cannot
+clone.  For those hosts, install straight from the signed release tarball:
+
+```bash
+curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz | tar -xz
+cd starbitrage-0.10.0
+./install.sh -y
+```
+
 <!-- install-end -->
 
 ---
@@ -130,7 +141,7 @@ known peers are address-less (#108) or within `bootstrap_fallback_secs`
 You should see log output like:
 
 ```
-INFO sbd: Starbitrage Daemon (sbd) starting version=0.9.2
+INFO sbd: Starbitrage Daemon (sbd) starting version=0.10.0
 INFO sbd: Node identity ready peer_id=12D3KooW...
 INFO sbd: P2P listening addr=/ip4/0.0.0.0/tcp/4001
 INFO sbd: Known-peer dial started
@@ -148,8 +159,8 @@ Expected output (example for a node behind home NAT):
 
 ```
 Peer ID:            12D3KooW...
-Version:            0.9.2
-Protocol:           1.0.0
+Version:            0.10.0
+Protocol:           1.1.0
 Reachability:       outbound-only
 NAT Status:         Private
 Relay Reservations: 1/3
@@ -274,7 +285,7 @@ To use a non-default data directory, either:
 ### Running Behind NAT / Outbound-Only (No Port Forwarding Required)
 
 Player nodes behind home routers, firewalls, or CGNAT work out of the box with **zero port forwarding**:
-- With the default `listen_addrs = ["/ip4/0.0.0.0/tcp/4001"]`, peers automatically verify reachability during the protocol `1.0.0` handshake (recording `direct` reachability on outbound direct-TCP dials, #117), classify an unreachable NAT'd node without any reputation or capacity penalty, and prompt `sbd` to reserve up to `max_relay_reservations = 3` Circuit Relay v2 `/p2p-circuit` slots across single-IP, multi-IP, or DNS relays (#116; opening relayed circuits on demand for genesis/unicast and closing them after `relayed_circuit_idle_secs = 5`).
+- With the default `listen_addrs = ["/ip4/0.0.0.0/tcp/4001"]`, peers automatically verify reachability during the protocol `1.1.0` handshake (floor `1.0.0`) (recording `direct` reachability on outbound direct-TCP dials, #117), classify an unreachable NAT'd node without any reputation or capacity penalty, and prompt `sbd` to reserve up to `max_relay_reservations = 3` Circuit Relay v2 `/p2p-circuit` slots across single-IP, multi-IP, or DNS relays (#116; opening relayed circuits on demand for genesis/unicast and closing them after `relayed_circuit_idle_secs = 5`).
 - If you know your node will never accept inbound TCP connections, you can skip binding a local listen port and settle outbound-only status in a single handshake RTT:
   ```toml
   [network]
@@ -337,6 +348,33 @@ to start) if no passphrase can be obtained and stdin is not a TTY.
 
 ---
 
+### Star System Visualizer (`[web]`, `sbd --web`, `--web-listen`)
+
+The daemon ships a built-in, strictly read-only HTTP + WebSocket visualizer
+(Deep-Space Observatory design system — see `DESIGN.md`):
+
+```toml
+[web]
+enabled = false                  # opt-in: zero HTTP sockets unless enabled
+listen_addr = "127.0.0.1:8080"  # bind address (port 0 = OS-assigned)
+cors_origins = []                # [] = same-origin; ["*"]; or explicit origins
+```
+
+```bash
+sbd --web                        # enable with the configured address
+sbd --web-listen 127.0.0.1:8080  # override the bind address (implies --web)
+```
+
+Endpoints: `GET /` (embedded UI), `/api/v1/meta`, `/api/v1/galaxy`,
+`/api/v1/systems/{system_id}`, `/api/v1/systems/{system_id}/clock`, and
+`/ws/v1/events`.  Only `GET` exists (mutations answer `405`); no admin
+RPCs, key material, or network plumbing are ever exposed through it.
+
+For a standalone `web/` deployment (UI served from a different origin),
+set `cors_origins` to the viewer origin and point the UI at the daemon with
+`?backend=https://<daemon-host>` — only `http`/`https` backend schemes are
+accepted (anything else falls back to same-origin).
+
 ## CLI Quick Reference
 
 ### `sbd` — Daemon
@@ -348,13 +386,15 @@ to start) if no passphrase can be obtained and stdin is not a TTY.
 | `sbd --init-config` | Write a complete default `config.toml` and exit |
 | `sbd --init-config --budget-mbps 100` | Write a config with a bandwidth budget |
 | `sbd --log-level debug` | Override log level |
+| `sbd --web` | Enable the built-in read-only Star System Visualizer web server |
+| `sbd --web-listen <ADDR:PORT>` | Bind address for the visualizer web server (implies `--web`) |
 | `sbd --help` | Full option reference |
 
 ### `sbadmin` — Admin CLI
 
 | Command | Description |
 |---------|-------------|
-| `sbadmin network status` | Pretty-printed JSON `node.status`: peer ID, version (`0.9.2`), protocol (`1.0.0`), reachability, NAT status, relay reservations/circuits, pre-handshake depth, peer count |
+| `sbadmin network status` | Pretty-printed JSON `node.status`: peer ID, version (`0.10.0`), protocol (`1.1.0`), reachability, NAT status, relay reservations/circuits, pre-handshake depth, peer count |
 | `sbadmin network peers` | Pretty-printed JSON `node.peers`: all known peers with `state`, active `connection_type` (`null` when disconnected), persisted `last_connection_type`, `reachability`, and favored flags (#125) |
 | `sbadmin --version` | Print `sbadmin` version |
 | `sbadmin --help` | Full command reference |
@@ -365,7 +405,7 @@ to start) if no passphrase can be obtained and stdin is not a TTY.
 |---------|-------------|
 | `sb init --data-dir <PATH>` | Create and initialise a data directory (offline, no daemon required) |
 | `sb init --db <PATH>` | Initialise a specific database file path (offline, no daemon required) |
-| `sb node status` | Version, protocol (`1.0.0`), reachability, NAT status, relay reservations (`active/max`) + circuit addresses, pending pre-handshake count, and connected peer count |
+| `sb node status` | Version, protocol (`1.1.0`), reachability, NAT status, relay reservations (`active/max`) + circuit addresses, pending pre-handshake count, and connected peer count |
 | `sb node peers` | List known peers (including idle `relay-only` and address-less peers) with `<type> (connected)` / `disconnected (last: <type>)` / `disconnected` status, reachability (`direct`, `relay-only`, ...), and favored flag (#125) |
 | `sb system candidates` | View star system generation candidates |
 | `sb system generate` | Request a new candidate star system from the network |
@@ -404,7 +444,7 @@ sbd --log-level debug
 
 Common causes:
 - **Outbound TCP blocked by firewall** — player nodes do **not** need inbound TCP 4001 open (outbound-only NAT works automatically), but outbound TCP to bootstrap/relay peers (default port 4001) must be allowed
-- **Version mismatch (`UPGRADE_REQUIRED`)** — `v0.9.x` (`0.9.0`–`0.9.2` interoperate) uses wire protocol `1.0.0` over versionless `/starbitrage/*` streams and rejects `0.8.0` (`3.0.0`), `0.7.1` (`2.0.0`), or older peers; ensure your binary is `0.9.2` (`sbd --version`)
+- **Version mismatch (`UPGRADE_REQUIRED`)** — `v0.10.0` uses wire protocol `1.1.0` (`MIN_PROTOCOL_VERSION = 1.0.0`, so `v0.10.0` and `v0.9.x` interoperate) over versionless `/starbitrage/*` streams and rejects `0.8.0` (`3.0.0`), `0.7.1` (`2.0.0`), or older peers; ensure your binary is `0.10.0` (`sbd --version`)
 - **No internet access** — `sbd` needs to reach `starbitrage.roguesignal.io` (or your configured `bootstrap_nodes`) on first start
 - **Another `sbd` already running** — check with `ps aux | grep sbd`; use `sbadmin network status` to verify
 
