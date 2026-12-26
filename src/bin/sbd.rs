@@ -5651,7 +5651,7 @@ fn execute_clock_probe(
     pending_probes: &mut SystemProbeState,
 ) {
     use starbitrage::daemon::galaxy::{
-        load_discovered_system, touch_discovered_liveness, GalaxyUiEvent,
+        load_discovered_system,
     };
     use starbitrage::daemon::web::ClockProbeAnswer;
 
@@ -5683,19 +5683,16 @@ fn execute_clock_probe(
     // ---- Local fast-path: this daemon hosts the system (Step 2 §4.3.1). ----
     if record.host_peer_id == identity.peer_id.to_string() {
         if let Ok(conn) = db.lock() {
-            // Minor 1 fix: emit the online event ONLY on an actual
-            // offline -> online transition (was_online == false).
-            let was_online = touch_discovered_liveness(&conn, &cmd.system_id, true, now_ms)
-                .unwrap_or(true);
-            if !was_online {
-                let _ = galaxy_events.send(GalaxyUiEvent::SystemOnline {
-                    system_id: cmd.system_id.clone(),
-                });
-            }
+            // R2-B3 fix: transition-only emission via the shared helper
+            // (SystemOnline ONLY on an offline -> online flip).
+            let _ = starbitrage::daemon::galaxy::apply_liveness_transition(
+                &conn,
+                galaxy_events,
+                &cmd.system_id,
+                true,
+                now_ms,
+            );
         }
-        // WHY no fallthrough event on db-unavailable: without a liveness
-        // stamp there is no transition to narrate; the WS clock_sync from
-        // the verified attestation carries the state.
         let _ = cmd.reply.send(ClockProbeAnswer {
             online: true,
             host_unix_ms: Some(now_ms),
@@ -5766,18 +5763,16 @@ fn execute_clock_probe(
     let Some((via, hop_limit)) = leg else {
         // No >= 1.1.0 leg exists at all: offline target is normal (#7) —
         // never an error against any relay.
-        // Minor 1 fix: emit the offline event ONLY on an actual
-        // online -> offline transition (was_online == true).
-        let mut transitioned = true;
+        // R2-B3 fix: transition-only emission via the shared helper
+        // (SystemOffline ONLY on an online -> offline flip).
         if let Ok(conn) = db.lock() {
-            transitioned =
-                touch_discovered_liveness(&conn, &cmd.system_id, false, now_ms)
-                    .unwrap_or(false);
-        }
-        if transitioned {
-            let _ = galaxy_events.send(GalaxyUiEvent::SystemOffline {
-                system_id: cmd.system_id.clone(),
-            });
+            let _ = starbitrage::daemon::galaxy::apply_liveness_transition(
+                &conn,
+                galaxy_events,
+                &cmd.system_id,
+                false,
+                now_ms,
+            );
         }
         let _ = cmd.reply.send(offline_answer(None));
         return;
@@ -6189,31 +6184,34 @@ fn handle_system_probe_event(
                         // Zero-trust relay (TC-016-020/021 case 5): verify the
                         // nonce, the host key against the discovered row, and
                         // the Ed25519 signature under the clock domain.
-                        let (host_pubkey_ok, record_host_peer_id) = match db.lock() {
+                        let record = match db.lock() {
                             Ok(conn) => {
-                                let row = starbitrage::daemon::galaxy::load_discovered_system(
+                                starbitrage::daemon::galaxy::load_discovered_system(
                                     &conn, &system_id,
                                 )
                                 .ok()
-                                .flatten();
-                                (
-                                    row.as_ref()
-                                        .map(|r| r.host_node_pubkey == att.host_node_pubkey)
-                                        .unwrap_or(false),
-                                    row.map(|r| r.host_peer_id).unwrap_or_default(),
-                                )
+                                .flatten()
                             }
-                            Err(_) => (false, String::new()),
+                            Err(_) => None,
                         };
-                        let nonce_ok = att.nonce == nonce;
-                        let sig_ok =
-                            starbitrage::daemon::galaxy::verify_clock_attestation(&att);
-                        // Minor 2 fix: the attestation must ALSO bind to the
-                        // exact system AND its recorded host (zero-trust relay,
-                        // TC-016-020/021 case 5).
-                        let field_binding_ok = att.system_id == system_id
-                            && att.host_peer_id == record_host_peer_id;
-                        if host_pubkey_ok && nonce_ok && sig_ok && field_binding_ok {
+                        // R2-B3 fix: the WHOLE binding (system_id +
+                        // host_peer_id + host_pubkey + nonce + Ed25519)
+                        // lives in verify_clock_attestation_for_record.
+                        let host_pubkey_arr: [u8; 32] = record
+                            .as_ref()
+                            .map(|r| r.host_node_pubkey.as_slice().try_into())
+                            .transpose()
+                            .ok()
+                            .flatten()
+                            .unwrap_or([0u8; 32]);
+                        let verified_ok = starbitrage::daemon::galaxy::verify_clock_attestation_for_record(
+                            &att,
+                            &system_id,
+                            &record.as_ref().map(|r| r.host_peer_id.clone()).unwrap_or_default(),
+                            &host_pubkey_arr,
+                            nonce,
+                        );
+                        if verified_ok {
                             // NTP-style offset (Step 2 §4.3.6 / TC-016-019):
                             // rtt = t3 - t0; offset = host - (t0 + rtt/2);
                             // rtt > 10 s discards the noisy offset SAMPLE while
@@ -6224,22 +6222,14 @@ fn handle_system_probe_event(
                                 att.host_unix_ms,
                             );
                             if let Ok(conn) = db.lock() {
-                                // Minor 1 fix: transition-only event.
-                                let was_online =
-                                    starbitrage::daemon::galaxy::touch_discovered_liveness(
-                                        &conn,
-                                        &system_id,
-                                        true,
-                                        now_ms,
-                                    )
-                                    .unwrap_or(true);
-                                if !was_online {
-                                    let _ = galaxy_events.send(
-                                        starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOnline {
-                                            system_id: system_id.clone(),
-                                        },
-                                    );
-                                }
+                                // R2-B3 fix: shared transition-only helper.
+                                let _ = starbitrage::daemon::galaxy::apply_liveness_transition(
+                                    &conn,
+                                    galaxy_events,
+                                    &system_id,
+                                    true,
+                                    now_ms,
+                                );
                             }
                             let _ = galaxy_events.send(
                                 starbitrage::daemon::galaxy::GalaxyUiEvent::ClockSync {
@@ -6273,23 +6263,15 @@ fn handle_system_probe_event(
                         // TC-016-022: an offline target routed through a
                         // HEALTHY relay is normal (#7) — mark the system
                         // offline, NEVER penalize the relay.
-                        // Minor 1 fix: transition-only offline event.
+                        // R2-B3 fix: shared transition-only helper.
                         if let Ok(conn) = db.lock() {
-                            let was_online =
-                                starbitrage::daemon::galaxy::touch_discovered_liveness(
-                                    &conn,
-                                    &system_id,
-                                    false,
-                                    now_ms,
-                                )
-                                .unwrap_or(false);
-                            if was_online {
-                                let _ = galaxy_events.send(
-                                    starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
-                                        system_id: system_id.clone(),
-                                    },
-                                );
-                            }
+                            let _ = starbitrage::daemon::galaxy::apply_liveness_transition(
+                                &conn,
+                                galaxy_events,
+                                &system_id,
+                                false,
+                                now_ms,
+                            );
                         }
                         starbitrage::daemon::web::ClockProbeAnswer {
                             online: false,
@@ -6349,23 +6331,15 @@ fn handle_system_probe_event(
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as i64;
-                // Minor 1 fix: transition-only offline event.
+                // R2-B3 fix: shared transition-only helper.
                 if let Ok(conn) = db.lock() {
-                    let was_online =
-                        starbitrage::daemon::galaxy::touch_discovered_liveness(
-                            &conn,
-                            &system_id,
-                            false,
-                            now_ms,
-                        )
-                        .unwrap_or(false);
-                    if was_online {
-                        let _ = galaxy_events.send(
-                            starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
-                                system_id: system_id.clone(),
-                            },
-                        );
-                    }
+                    let _ = starbitrage::daemon::galaxy::apply_liveness_transition(
+                        &conn,
+                        galaxy_events,
+                        &system_id,
+                        false,
+                        now_ms,
+                    );
                 }
                 if let Some(reply) = web_reply {
                     let _ = reply.send(starbitrage::daemon::web::ClockProbeAnswer {

@@ -831,7 +831,11 @@ async function drawPlanetarySystem(tMs) {
     ctx.ellipse(cx, cy, rx, rx * 0.35, -0.4, 0, M.TAU);
     ctx.stroke();
     ctx.restore();
-    registerHit(cx, cy, rx, { kind: "sub-orbital-body", subIdx: si });
+    registerRingHit(
+      cx, cy, rx, rx * 0.35,
+      0.55, // innerRatio: band clicks stay near the drawn stroke
+      { kind: "sub-orbital-body", subIdx: si }
+    );
     ringVisual += 1;
   }
 
@@ -1155,14 +1159,55 @@ canvas.addEventListener(
 // hit-testing reads the ACTUAL rendered positions, never recomputes them.
 const hitRegistry = { entries: [] };
 
+/// Register a filled circular hit shape (stars, planets, moons).
 function registerHit(mx, my, radius, dispatch) {
-  hitRegistry.entries.push({ mx, my, radius, dispatch });
+  hitRegistry.entries.push({ shape: "circle", mx, my, radius, dispatch });
+}
+
+/// R2-B1 fix: register an ANNULAR (elliptical band) hit shape for rings.
+/// A click inside the inner hole must NOT hit the ring — only clicks in
+/// the band `[innerScale .. 1.0]` of the scaled ellipse do.
+function registerRingHit(cx, cy, rx, ry, innerRatio, dispatch) {
+  hitRegistry.entries.push({
+    shape: "ring",
+    mx: cx,
+    my: cy,
+    radius: rx,
+    ry,
+    innerRatio,
+    dispatch,
+  });
+}
+
+function pointHitsShape(shape, mx, my) {
+  const dx = mx - shape.mx;
+  const dy = my - shape.my;
+  if (shape.shape === "ring") {
+    // Elliptical annulus: normalize by the (rx, ry) radii; the band is
+    // [innerRatio .. 1.0] (a small click tolerance pads the outer edge).
+    const ry_ = shape.ry ?? shape.radius * 0.35;
+    const nx = dx / Math.max(1e-9, shape.radius);
+    const ny = dy / Math.max(1e-9, ry_);
+    const norm = nx * nx + ny * ny;
+    return norm >= shape.innerRatio * shape.innerRatio && norm <= 1.15;
+  }
+  // Circle.
+  return Math.hypot(dx, dy) <= shape.radius;
+}
+
+/// Test/controller accessor: the live hit registry (R2-B2).
+function hitRegistryEntries() {
+  return hitRegistry.entries;
 }
 
 function hitTest(mx, my) {
-  // B2 fix: hit-test EVERY interactive tier from the live registry.
-  for (const e of hitRegistry.entries) {
-    if (Math.hypot(e.mx - mx, e.my - my) <= e.radius) {
+  // R2-B1 fix: hit-test EVERY interactive tier from the live registry,
+  // scanning in REVERSE registration order — later-registered shapes are
+  // drawn on top (moons register after rings; rings after the planet),
+  // so reverse order lets topmost bodies win.
+  for (let i = hitRegistry.entries.length - 1; i >= 0; i--) {
+    const e = hitRegistry.entries[i];
+    if (pointHitsShape(e, mx, my)) {
       return { kind: e.dispatch.kind, ...e.dispatch };
     }
   }
@@ -1179,14 +1224,88 @@ function hover(ev) {
   tip.hidden = false;
   tip.style.left = `${Math.min(ev.clientX + 14, W() - 300)}px`;
   tip.style.top = `${ev.clientY + 14}px`;
-  const s = hit.sys;
-  tip.innerHTML = `<div class="t-name">${escapeHtml(s.name)}</div>
-    <dl>
-    <div class="t-row"><dt>CLASS</dt><dd>${s.spectral_class ?? "—"}</dd></div>
-    <div class="t-row"><dt>SCORE</dt><dd>${s.scores?.overall ?? "—"}</dd></div>
-    <div class="t-row"><dt>TELEMETRY</dt><dd>${s.online ? "LOCKED" : "ANOMALY"}</dd></div>
-    </dl>`;
+  // R2-B1 fix: branch on hit.kind — Tier 1/2 body hits NEVER
+  // dereference hit.sys (it is undefined for orbital/sub-orbital/star
+  // kinds, which used to throw on every pointermove).
+  switch (hit.kind) {
+    case "system": {
+      const s = hit.sys;
+      tip.innerHTML = `<div class="t-name">${escapeHtml(s.name)}</div>
+        <dl>
+        <div class="t-row"><dt>CLASS</dt><dd>${s.spectral_class ?? "—"}</dd></div>
+        <div class="t-row"><dt>SCORE</dt><dd>${s.scores?.overall ?? "—"}</dd></div>
+        <div class="t-row"><dt>TELEMETRY</dt><dd>${s.online ? "LOCKED" : "ANOMALY"}</dd></div>
+        </dl>`;
+      break;
+    }
+    case "orbital-body": {
+      // Tier 1 planet/belt tooltip: body type + orbit readout.
+      const p = planetByIndex(hit.idx);
+      tip.innerHTML = `<div class="t-name">${escapeHtml(
+        p ? bodyDisplayName(p) : "ORBITAL BODY"
+      )}</div>
+        <dl>
+        <div class="t-row"><dt>TYPE</dt><dd>${p?.body_type ?? "—"}</dd></div>
+        <div class="t-row"><dt>ORBIT</dt><dd>${p ? `${p.orbital_radius_au} AU` : "—"}</dd></div>
+        <div class="t-row"><dt>PERIOD</dt><dd>${p ? `${p.orbital_period_days} d` : "—"}</dd></div>
+        </dl>`;
+      break;
+    }
+    case "sub-orbital-body": {
+      // Tier 2 moon/ring tooltip: real genome-derived params.
+      const sub = subBodyByIndex(hit.subIdx);
+      tip.innerHTML = `<div class="t-name">${escapeHtml(
+        sub ? sub.body_type.toUpperCase() : "SUB-ORBITAL BODY"
+      )}</div>
+        <dl>
+        ${
+          sub?.body_type === "Moon"
+            ? `<div class="t-row"><dt>ORBIT</dt><dd>${sub.a_m_rp ?? "—"} R<sub>p</sub></dd></div>
+               <div class="t-row"><dt>PERIOD</dt><dd>${sub.period_days ?? "—"} d</dd></div>`
+            : sub?.body_type === "Ring segment"
+            ? `<div class="t-row"><dt>BAND</dt><dd>${sub.r_inner_rp ?? "—"} – ${sub.r_outer_rp ?? "—"} R<sub>p</sub></dd></div>
+               <div class="t-row"><dt>OPTICAL DEPTH</dt><dd>${sub.tau ?? "—"}</dd></div>`
+            : ""
+        }
+        </dl>`;
+      break;
+    }
+    case "central-planet-leaf":
+    case "star-leaf": {
+      const name =
+        hit.kind === "star-leaf"
+          ? state.nav.breadcrumb[1]?.label ?? "STAR"
+          : state.nav.breadcrumb[2]?.label ?? "PLANET";
+      tip.innerHTML = `<div class="t-name">${escapeHtml(name)}</div>
+        <dl>
+        <div class="t-row"><dt>VIEW</dt><dd>TERMINAL LEAF</dd></div>
+        <div class="t-row"><dt>CLICK</dt><dd>OPEN SURVEY</dd></div>
+        </dl>`;
+      break;
+    }
+    default:
+      tip.innerHTML = "";
+      break;
+  }
   tip.classList.add("glass-card");
+}
+
+/// Detail-cache helper: the planet at orbital index (Tier 1 hover).
+function planetByIndex(idx) {
+  const detail = detailCache.get(state.nav.watchedSystemId ?? "");
+  return detail?.planets?.[idx] ?? null;
+}
+
+/// Detail-cache helper: the sub-orbital body at raw index (Tier 2 hover).
+function subBodyByIndex(subIdx) {
+  const detail = detailCache.get(state.nav.watchedSystemId ?? "");
+  return detail?.planets?.[state.selectedPlanetIdx ?? -1]?.sub_orbital_bodies?.[subIdx] ?? null;
+}
+
+/// Tier 1 display name for a planet/belt (breadcrumb-consistent).
+function bodyDisplayName(p) {
+  const sysName = state.nav.breadcrumb[1]?.label ?? "";
+  return `${sysName ? sysName + " " : ""}${roman((p.orbital_index ?? 0) + 1)}`;
 }
 
 async function click(ev) {
@@ -1205,6 +1324,17 @@ async function click(ev) {
     case "star-leaf":
       jumpToLeafStar();
       break;
+    case "central-planet-leaf": {
+      // R2-B1 fix: Tier 2 -> Tier 3 leaf for the currently selected
+      // planet (TC-016-031 step 4: the central planet is a leaf body).
+      const planetName =
+        state.nav.breadcrumb[2]?.label ??
+        `${state.nav.breadcrumb[1]?.label ?? "STAR"} ${roman((state.selectedPlanetIdx ?? 0) + 1)}`;
+      state.selectedSubIdx = null;
+      state.nav = M.selectSubOrbitalBody({ ...state.nav }, planetName);
+      syncHud();
+      break;
+    }
     default:
       break;
   }
@@ -1289,8 +1419,30 @@ export async function main() {
   requestAnimationFrame(frame);
 }
 
-if (typeof window !== "undefined" && !window.__STARBITRAGE_NO_BOOT__) {
+if (
+  typeof globalThis !== "undefined" &&
+  !globalThis.__STARBITRAGE_NO_BOOT__
+) {
   main().catch((e) => {
     console.error("visualizer boot failed", e);
   });
 }
+
+// R2-B2 fix: export the live controller/hit-test/render surface so the
+// Node seam test (tests/web_visualizer.rs) drives THIS module directly.
+export {
+  state,
+  hitTest,
+  hitRegistryEntries,
+  hover,
+  click,
+  jumpTo,
+  drawGalaxy,
+  drawStarSystem,
+  drawPlanetarySystem,
+  drawLeafObject,
+  renderSurvey,
+  planetByIndex,
+  subBodyByIndex,
+  bodyDisplayName,
+};

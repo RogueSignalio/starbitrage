@@ -1596,24 +1596,88 @@ pub fn touch_discovered_liveness(
     online: bool,
     now_ms: i64,
 ) -> AnyhowResult<bool> {
-    let previous_online: Option<i64> = conn
+    // Option<Option<i64>>: outer = row found?, inner = online?
+    let previous_online: Option<Option<i64>> = conn
         .query_row(
             "SELECT last_seen_online_at FROM discovered_systems WHERE system_id = ?1",
             [system_id],
-            |row| row.get(0),
+            |row| row.get::<_, Option<i64>>(0),
         )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => rusqlite::Error::QueryReturnedNoRows,
+            other => other,
         })
-        .map_err(|e| anyhow::Error::new(e).context("reading liveness"))?;
+        .ok();
+    let _ = &previous_online;
     conn.execute(
         "UPDATE discovered_systems SET last_seen_online_at = ?2 WHERE system_id = ?1",
         rusqlite::params![system_id, if online { Some(now_ms) } else { None }],
     )
     .map_err(|e| anyhow::Error::new(e).context("updating liveness"))?;
-    Ok(previous_online.is_some())
+    Ok(previous_online.flatten().is_some())
+}
+
+/// #16 (Step 6 R2 fix, Blocker #3): verify a `SignedClockAttestation`
+/// against a specific discovered-system record — binding EVERY field.
+///
+/// * Checks (all must hold):
+///   1. `att.system_id == expected_system_id` (the attestation names THIS
+///      system — a relay cannot substitute another system's clock),
+///   2. `att.host_peer_id == expected_host_peer_id` (the hosting PeerId
+///      matches the discovered row),
+///   3. `att.host_node_pubkey == expected_host_pubkey` (the Ed25519 key
+///      matches the discovered row's host key),
+///   4. `att.nonce == expected_nonce` (correlation with the probe),
+///   5. the Ed25519 signature verifies under [`SYSTEM_CLOCK_DOMAIN`].
+/// * Side effects: none (pure).
+pub fn verify_clock_attestation_for_record(
+    att: &SignedClockAttestation,
+    expected_system_id: &str,
+    expected_host_peer_id: &str,
+    expected_host_pubkey: &[u8; 32],
+    expected_nonce: u64,
+) -> bool {
+    att.system_id == expected_system_id
+        && att.host_peer_id == expected_host_peer_id
+        && att.host_node_pubkey == *expected_host_pubkey
+        && att.nonce == expected_nonce
+        && verify_clock_attestation(att)
+}
+
+/// #16 (Step 6 R2 fix, Minor #1): apply a liveness transition with
+/// transition-only event emission.
+///
+/// * Stamps `discovered_systems.last_seen_online_at` (online) or NULLs it
+///   (offline) via [`touch_discovered_liveness`], then emits
+///   [`GalaxyUiEvent::SystemOnline`] ONLY on an actual offline -> online
+///   flip, or [`GalaxyUiEvent::SystemOffline`] ONLY on an actual
+///   online -> offline flip.  Steady-state repeats emit NOTHING (30 s
+///   periodic probes stay quiet on the UI).
+/// * Returns the previous online state (for callers that need it).
+/// * Side effects: writes `discovered_systems`; sends on `galaxy_events`.
+pub fn apply_liveness_transition(
+    conn: &Connection,
+    galaxy_events: &GalaxyEventBus,
+    system_id: &str,
+    online: bool,
+    now_ms: i64,
+) -> AnyhowResult<bool> {
+    let was_online = touch_discovered_liveness(conn, system_id, online, now_ms)?;
+    match (was_online, online) {
+        (false, true) => {
+            let _ = galaxy_events.send(GalaxyUiEvent::SystemOnline {
+                system_id: system_id.to_string(),
+            });
+        }
+        (true, false) => {
+            let _ = galaxy_events.send(GalaxyUiEvent::SystemOffline {
+                system_id: system_id.to_string(),
+            });
+        }
+        // Steady state: zero events (Minor #1 fix).
+        _ => {}
+    }
+    Ok(was_online)
 }
 
 #[cfg(test)]
@@ -2607,5 +2671,155 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let back: SystemClockProbeRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, req);
+    }
+
+    // =========================================================================
+    // Step 6 R2 fix tests (Blocker #3): kill M15a (clock attestation record
+    // binding) and M15b (transition-only liveness events).
+    // =========================================================================
+
+    /// Shared fixture: a valid DOMAIN-SEPARATED signed attestation.
+    /// WHY crypto::sign (not raw ed25519): verify_clock_attestation checks
+    /// under SYSTEM_CLOCK_DOMAIN via crypto::verify, so the fixture must
+    /// sign the same domain to be valid.
+    fn r2_attestation_fixture() -> (SignedClockAttestation, [u8; 32], String, String) {
+        let secret: [u8; 32] =
+            crate::crypto::shake256(b"r2-clock-host", 32).as_slice().try_into().unwrap();
+        let pk = crate::crypto::pubkey_from_secret(&secret);
+        let peer = peer_id_from_ed25519_pubkey(&pk).expect("peer");
+        let system_id = "c10c".repeat(8);
+        let mut att = SignedClockAttestation {
+            system_id: system_id.clone(),
+            host_peer_id: peer.clone(),
+            host_node_pubkey: pk,
+            nonce: 777,
+            host_unix_ms: 1_798_301_198_224,
+            signature: Vec::new(),
+        };
+        let payload = clock_attestation_payload(&att);
+        att.signature = crate::crypto::sign(&secret, SYSTEM_CLOCK_DOMAIN, &payload).to_vec();
+        (att, secret, system_id, peer)
+    }
+
+    /// M15a kill: a VALIDLY-SIGNED attestation bound to the WRONG system id
+    /// or the WRONG host peer id must verify FALSE — a relay cannot
+    /// substitute another record's clock.
+    #[test]
+    fn r2_m15a_kill_record_binding() {
+        let (att, _sk, system_id, peer) = r2_attestation_fixture();
+
+        // Correct record: verifies TRUE.
+        let mut correct_pk = [0u8; 32];
+        correct_pk.copy_from_slice(&att.host_node_pubkey);
+        assert!(
+            verify_clock_attestation_for_record(&att, &system_id, &peer, &correct_pk, 777),
+            "a fully-bound valid attestation must verify true"
+        );
+
+        // M15a kill case 1: wrong expected system_id -> FALSE.
+        let wrong_system = "dead".repeat(8);
+        assert!(
+            !verify_clock_attestation_for_record(&att, &wrong_system, &peer, &correct_pk, 777),
+            "an attestation bound to another system must NOT verify"
+        );
+
+        // M15a kill case 2: wrong expected host peer id -> FALSE.
+        assert!(
+            !verify_clock_attestation_for_record(
+                &att,
+                &system_id,
+                "12D3KooWOTherWrongPeerAAAAAAAAAAAAAAAAAAAAAAAAA",
+                &correct_pk,
+                777
+            ),
+            "an attestation bound to another host peer must NOT verify"
+        );
+
+        // M15a kill case 3: wrong nonce -> FALSE.
+        assert!(
+            !verify_clock_attestation_for_record(&att, &system_id, &peer, &correct_pk, 778),
+            "a nonce-mismatched attestation must NOT verify"
+        );
+
+        // M15a kill case 4: wrong expected pubkey -> FALSE.
+        assert!(
+            !verify_clock_attestation_for_record(&att, &system_id, &peer, &[0u8; 32], 777),
+            "a pubkey-mismatched attestation must NOT verify"
+        );
+    }
+
+    /// M15b kill: repeated steady-state liveness probes emit ZERO events;
+    /// only actual transitions emit (offline -> online exactly once,
+    /// online -> offline exactly once).
+    #[test]
+    fn r2_m15b_kill_transition_only_events() {
+        let conn = crate::storage::init_db(":memory:").expect("v7 db");
+        let bus = galaxy_event_bus();
+        let mut rx = bus.subscribe();
+        let system_id = "f00d".repeat(8);
+
+        // Seed a discovered row (start OFFLINE: last_seen_online_at NULL).
+        let host_pk = crate::crypto::shake256(b"r2-m15b-host", 32);
+        let record = DiscoveredSystemRecord {
+            system_id: system_id.clone(),
+            name: "M15bStar".to_string(),
+            status: "fallow".to_string(),
+            host_peer_id: "12D3KooWM15bHostPeer".to_string(),
+            host_node_pubkey: host_pk.clone(),
+            genesis_pubkey: host_pk.clone(),
+            star_genome: crate::crypto::shake256(b"r2-m15b-genome", 128),
+            spectral_class: "G".to_string(),
+            orbital_slots: 5,
+            metallicity: 0.0,
+            x: 100.0,
+            y: 200.0,
+            z: 5.0,
+            arm_index: 2,
+            galactic_radius: 223.0,
+            homeworld_name: None,
+            homeworld_orbital_index: None,
+            species_name: None,
+            cert_strength: "weak".to_string(),
+            certificate_json: "{}".to_string(),
+            provider_pubkeys_json: "[]".to_string(),
+            announce_timestamp: 1,
+            announce_signature: vec![0u8; 64],
+            first_discovered_at: 1,
+            last_seen_online_at: None,
+        };
+        upsert_discovered_system(&conn, &record).expect("seed");
+
+        // 1st online probe (offline -> online): emits exactly ONE SystemOnline.
+        apply_liveness_transition(&conn, &bus, &system_id, true, 1000).expect("t1");
+        let mut events = 0;
+        while let Ok(_ev) = rx.try_recv() {
+            events += 1;
+        }
+        assert_eq!(events, 1, "the offline -> online flip emits exactly ONE event");
+
+        // 2nd + 3rd steady-state online probes (M15b kill): ZERO events.
+        apply_liveness_transition(&conn, &bus, &system_id, true, 2000).expect("t2");
+        apply_liveness_transition(&conn, &bus, &system_id, true, 3000).expect("t3");
+        let mut events = 0;
+        while let Ok(_ev) = rx.try_recv() {
+            events += 1;
+        }
+        assert_eq!(events, 0, "steady-state online probes must emit ZERO events");
+
+        // Offline probe (online -> offline): exactly ONE SystemOffline.
+        apply_liveness_transition(&conn, &bus, &system_id, false, 4000).expect("t4");
+        let mut events = 0;
+        while let Ok(_ev) = rx.try_recv() {
+            events += 1;
+        }
+        assert_eq!(events, 1, "the online -> offline flip emits exactly ONE event");
+
+        // 2nd offline probe: ZERO events (M15b kill leg 2).
+        apply_liveness_transition(&conn, &bus, &system_id, false, 5000).expect("t5");
+        let mut events = 0;
+        while let Ok(_ev) = rx.try_recv() {
+            events += 1;
+        }
+        assert_eq!(events, 0, "steady-state offline probes must emit ZERO events");
     }
 }

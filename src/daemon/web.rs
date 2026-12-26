@@ -629,21 +629,15 @@ async fn probe_coalesced(
             let now_ms = now_unix_ms();
             // Stamp liveness offline + emit the transition event (the
             // daemon-side arms do the same on OutboundFailure/Unreachable).
-            // Minor 1 fix: transition-only offline event (was_online == true).
-            let mut transitioned = false;
+            // R2-B3 fix: shared transition-only helper (web backstop).
             if let Ok(conn) = state.db.lock() {
-                transitioned = crate::daemon::galaxy::touch_discovered_liveness(
+                let _ = crate::daemon::galaxy::apply_liveness_transition(
                     &conn,
+                    &state.galaxy_events,
                     system_id,
                     false,
                     now_ms,
-                )
-                .unwrap_or(false);
-            }
-            if transitioned {
-                let _ = state.galaxy_events.send(GalaxyUiEvent::SystemOffline {
-                    system_id: system_id.to_string(),
-                });
+                );
             }
             ClockProbeAnswer {
                 online: false,

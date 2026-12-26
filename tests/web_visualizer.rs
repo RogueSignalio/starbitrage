@@ -644,280 +644,301 @@ console.log(JSON.stringify(lines));
     );
 }
 // ===========================================================================
-// Step 6 remediation seam test (Blockers #1/#2/#3): feed ACTUAL
-// Rust-serialized /api/v1/galaxy + /api/v1/systems/:id payloads into the
-// frontend model + hit-test + survey helpers (via node) and prove the
-// Tier 0 -> 1 -> 2 -> 3 -> 2 -> 1 -> 0 round trip works end-to-end with
-// zero NaN / TypeError.
+// Step 6 R2 remediation seam test (R2-Blockers #1/#2): spawn the REAL
+// `web::spawn_server`, fetch its REAL HTTP payloads, and drive the REAL
+// `web/app.js` controller (via node) through the full 4-tier round trip.
+// Kills M13a (hitTest), M13b (jumpTo wipe), and the M11/M12 seam legs.
 // ===========================================================================
 #[test]
 fn tc_16_028_fix_api_ui_seam_end_to_end() {
-    // 1. Build a real system via the genesis pipeline + galaxy persistence
-    //    (the exact path the daemon uses), then serialize BOTH payloads the
-    //    same way src/daemon/web.rs does.
     use starbitrage::daemon::galaxy::{
-        self, DiscoveredSystemRecord, GalaxyRequest, SystemLegitimacyProof,
-        GALAXY_ANNOUNCE_DOMAIN,
+        self, DiscoveredSystemRecord, SystemLegitimacyProof, GALAXY_ANNOUNCE_DOMAIN,
     };
     use starbitrage::daemon::identity::NodeIdentity;
+    use starbitrage::daemon::config::WebConfig;
+    use starbitrage::daemon::web;
+
+    // ---- 1. Real server on an ephemeral port backed by a seeded v7 DB ----
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("seam.db");
+    {
+        let conn = starbitrage::storage::init_db(db_path.to_str().unwrap()).expect("v7 db");
+        drop(conn);
+    }
 
     let identity = NodeIdentity::generate().expect("identity");
-    let host_secret = starbitrage::daemon::entropy::secret_from_identity(&identity)
-        .expect("host secret");
+    let host_secret =
+        starbitrage::daemon::entropy::secret_from_identity(&identity).expect("secret");
     let host_pk = starbitrage::daemon::entropy::pubkey_from_identity(&identity).expect("pk");
-    let star_genome = starbitrage::crypto::shake256(b"tc-16-seam-system", 128);
 
-    // Seed a system WITH a moon + a ring so the sub-orbital paths exist.
-    let system_id = galaxy::derive_system_id(&star_genome, &host_pk);
-    let mut announcement = galaxy::GalaxySystemAnnouncement {
-        system_id: system_id.clone(),
-        name: "SeamStar".to_string(),
-        status: "homestar".to_string(),
-        host_peer_id: galaxy::peer_id_from_ed25519_pubkey(&host_pk).expect("peer"),
-        host_node_pubkey: host_pk,
-        genesis_pubkey: host_pk,
-        star_genome: star_genome.clone(),
-        homeworld_name: None,
-        homeworld_orbital_index: None,
-        species_name: None,
-        created_at: 1_798_300_000,
-        announce_timestamp: 1_798_300_000,
-        is_live_ceremony: false,
-        proof: SystemLegitimacyProof::BootstrapSeed {
-            entropy_pool: starbitrage::crypto::shake256(b"tc-16-seam-pool", 48),
-            seed_pubkey: host_pk,
-            nonce: vec![0x77u8; 16],
-        },
-        host_signature: Vec::new(),
-    };
-    let payload = galaxy::galaxy_announce_payload(&announcement);
-    announcement.host_signature =
-        starbitrage::crypto::sign(&host_secret, GALAXY_ANNOUNCE_DOMAIN, &payload).to_vec();
-
-    let conn = starbitrage::storage::init_db(":memory:").expect("v7 db");
-    let record =
-        DiscoveredSystemRecord::from_verified_announcement(&announcement, "galactic_seed", 0)
-            .expect("record");
-    galaxy::upsert_discovered_system(&conn, &record).expect("upsert");
-
-    // 2. The galaxy payload (Blocker #1 shape).
-    let mut galaxy_systems = Vec::new();
-    for ann in galaxy::catalog_announcements(&conn).expect("catalog") {
-        let star = starbitrage::genesis::star::parse_star(&ann.star_genome);
-        let rec = DiscoveredSystemRecord::from_verified_announcement(&ann, "galactic_seed", 0)
-            .expect("rec");
+    // Deterministic seed scan: a system with BOTH a ring+moon planet AND
+    // a satellite-free planet (the Tier-1 -> Tier-3 bypass shape).
+    let mut seed_label = String::new();
+    let mut target_system_id = String::new();
+    for i in 0..64u32 {
+        let label = format!("r2-seam-genome-{i}");
+        let star_genome = starbitrage::crypto::shake256(label.as_bytes(), 128);
         let sys = starbitrage::genesis::reconstruct_system_from_genome(
-            &rec.name, &rec.star_genome, &rec.genesis_pubkey,
+            "ProbeStar", &star_genome, &host_pk,
         )
         .expect("reconstruct");
-        let scores = starbitrage::scoring::score_system(&sys);
-        galaxy_systems.push(serde_json::json!({
-            "system_id": ann.system_id,
-            "name": ann.name,
-            "status": ann.status,
-            "spectral_class": star.spectral_symbol,
-            "spectral_name": star.spectral_name,
-            "is_binary": star.is_binary,
-            "orbital_slots": star.orbital_slots,
-            "position": {
-                "x": rec.x, "y": rec.y, "z": rec.z,
-                "arm_index": rec.arm_index, "radius": rec.galactic_radius,
-            },
-            "scores": {
-                "habitability": scores.habitability, "resources": scores.resources,
-                "strategic": scores.strategic, "overall": scores.overall,
-                "label": scores.label,
-            },
-            "online": rec.last_seen_online_at.is_some(),
-        }));
-    }
-    let galaxy_payload = serde_json::json!({
-        "server_unix_ms": 1_798_301_234_567i64,
-        "systems": galaxy_systems,
-    });
-
-    // 3. The system-detail payload (Blocker #3 shape): planets with the
-    //    authoritative sub-orbital orbital params.
-    let detail = starbitrage::genesis::reconstruct_system_from_genome(
-        "SeamStar", &star_genome, &host_pk,
-    )
-    .expect("detail reconstruct");
-    let planets: Vec<serde_json::Value> = detail
-        .planets
-        .iter()
-        .map(|p| {
-            let subs: Vec<serde_json::Value> = p
+        let has_sub = sys.planets.iter().any(|p| {
+            p.moons.iter().any(|m| {
+                m.body_type == starbitrage::genesis::moon::SubOrbitalBodyType::RingSegment
+            }) && p
                 .moons
                 .iter()
-                .map(|m| {
-                    use starbitrage::physics::orbits as orb;
-                    match m.body_type {
-                        starbitrage::genesis::moon::SubOrbitalBodyType::Moon => {
-                            let rank = p.moons.iter()
-                                .filter(|x| x.body_type == m.body_type)
-                                .take_while(|x| x.orbital_index != m.orbital_index)
-                                .count() as u32;
-                            let a_m = orb::moon_semi_major_axis_rp(&m.raw_genome, rank);
-                            serde_json::json!({
-                                "body_type": "Moon",
-                                "orbital_index": m.orbital_index,
-                                "a_m_rp": a_m,
-                                "e_m": orb::moon_eccentricity(&m.raw_genome),
-                                "m0_rad": orb::moon_epoch_mean_anomaly(&m.raw_genome),
-                                "omega_rad": orb::moon_arg_of_periapsis(&m.raw_genome),
-                                "period_days": orb::moon_orbital_period_days(
-                                    a_m, p.radius_earth, p.mass_earth),
-                            })
-                        }
-                        starbitrage::genesis::moon::SubOrbitalBodyType::RingSegment => {
-                            let rank = p.moons.iter()
-                                .filter(|x| x.body_type == m.body_type)
-                                .take_while(|x| x.orbital_index != m.orbital_index)
-                                .count() as u32;
-                            let band = orb::ring_band_geometry(
-                                &m.raw_genome, rank, p.mass_earth, p.radius_earth);
-                            serde_json::json!({
-                                "body_type": "Ring segment",
-                                "orbital_index": m.orbital_index,
-                                "r_inner_rp": band.inner_radius_rp,
-                                "r_outer_rp": band.outer_radius_rp,
-                                "tau": band.optical_depth,
-                                "inner_edge_period_days": band.inner_edge_period_days,
-                            })
-                        }
-                    }
-                })
-                .collect();
-            serde_json::json!({
-                "orbital_index": p.orbital_index,
-                "body_type": p.body_type.name(),
-                "sub_orbital_bodies": subs,
-                "m0_rad": starbitrage::physics::planet_epoch_mean_anomaly(&p.raw_genome),
-                "omega_rad": starbitrage::physics::planet_arg_of_periapsis(&p.raw_genome),
-            })
-        })
-        .collect();
-    let detail_payload = serde_json::json!({
-        "system_id": system_id,
-        "name": "SeamStar",
-        "star": { "spectral_class": detail.star.spectral_symbol },
-        "planets": planets,
-        "genesis_lineage": {
-            "cert_strength": record.cert_strength,
-            "created_at": record.first_discovered_at,
-            "provider_systems": [],
-        },
-    });
+                .any(|m| m.body_type == starbitrage::genesis::moon::SubOrbitalBodyType::Moon)
+        });
+        let has_bare = sys.planets.iter().any(|p| p.moons.is_empty());
+        if has_sub && has_bare {
+            seed_label = label;
+            target_system_id = galaxy::derive_system_id(&star_genome, &host_pk);
+            break;
+        }
+    }
+    assert!(!seed_label.is_empty(), "found a qualifying seed within 64 tries");
 
-    // 4. Drive the frontend model in node: the nav state machine +
-    //    math.js orbital evaluation over the REAL payloads.
-    let fixture = serde_json::json!({
-        "galaxy": galaxy_payload,
-        "detail": detail_payload,
+    // Seed the discovered row through the production announcement path.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("reopen seed");
+        let star_genome = starbitrage::crypto::shake256(seed_label.as_bytes(), 128);
+        let mut announcement = galaxy::GalaxySystemAnnouncement {
+            system_id: target_system_id.clone(),
+            name: "ProbeStar".to_string(),
+            status: "homestar".to_string(),
+            host_peer_id: galaxy::peer_id_from_ed25519_pubkey(&host_pk).expect("peer"),
+            host_node_pubkey: host_pk,
+            genesis_pubkey: host_pk,
+            star_genome,
+            homeworld_name: None,
+            homeworld_orbital_index: None,
+            species_name: None,
+            created_at: 1_798_300_000,
+            announce_timestamp: 1_798_300_000,
+            is_live_ceremony: false,
+            proof: SystemLegitimacyProof::BootstrapSeed {
+                entropy_pool: starbitrage::crypto::shake256(b"r2-seam-pool", 48),
+                seed_pubkey: host_pk,
+                nonce: vec![0x77u8; 16],
+            },
+            host_signature: Vec::new(),
+        };
+        let payload = galaxy::galaxy_announce_payload(&announcement);
+        announcement.host_signature =
+            starbitrage::crypto::sign(&host_secret, GALAXY_ANNOUNCE_DOMAIN, &payload).to_vec();
+        let record =
+            DiscoveredSystemRecord::from_verified_announcement(&announcement, "galactic_seed", 0)
+                .expect("record");
+        galaxy::upsert_discovered_system(&conn, &record).expect("upsert");
+    }
+
+    // Spawn the REAL server (tokio current-thread runtime for the test).
+    let db = std::sync::Arc::new(std::sync::Mutex::new(
+        rusqlite::Connection::open(&db_path).expect("server db"),
+    ));
+    let bus = galaxy::galaxy_event_bus();
+    let web_cfg = WebConfig {
+        enabled: true,
+        listen_addr: "127.0.0.1:0".to_string(),
+        cors_origins: vec![],
+    };
+    // WHY multi_thread (not current_thread): axum::serve runs in a tokio
+    // task on this runtime; once block_on returns, a current-thread
+    // runtime never polls it again and the node driver's fetch hangs.
+    // A multi-thread runtime keeps the server task alive on a worker
+    // thread while the main thread blocks on the node subprocess.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut handle = rt
+        .block_on(web::spawn_server(&web_cfg, db, bus))
+        .expect("spawn");
+    let addr = handle.local_addr;
+    drop(handle.take_probe_rx());
+
+    // ---- 2. The node driver: load REAL web/app.js against REAL HTTP ----
+    let driver = r#"
+globalThis.__STARBITRAGE_NO_BOOT__ = true;
+// Minimal DOM/browser stubs so app.js loads under Node (R2-B2).
+const elements = new Map();
+function stubEl(id) {
+  if (!elements.has(id)) {
+    elements.set(id, {
+      id, hidden: false, innerHTML: "", textContent: "", value: "",
+      style: {}, classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      addEventListener() {}, append() {},
     });
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    let fixture_path = tmp.path().join("seam.json");
-    std::fs::write(
-        &fixture_path,
-        serde_json::to_vec(&fixture).expect("serialize fixture"),
-    )
-    .expect("write fixture");
-    let driver = tmp.path().join("seam.mjs");
-    std::fs::write(
-        &driver,
-        r#"
-const fs = await import("node:fs");
-const fixture = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-const m = await import("file://" + process.argv[3]);
+  }
+  return elements.get(id);
+}
+const canvasStub = {
+  width: 1280, height: 800,
+  getContext: () => ({
+    setTransform() {}, fillRect() {}, beginPath() {}, arc() {}, fill() {},
+    stroke() {}, moveTo() {}, lineTo() {}, closePath() {}, save() {}, restore() {},
+    clip() {}, ellipse() {}, quadraticCurveTo() {}, translate() {}, rotate() {},
+    scale() {}, createRadialGradient() {
+      return { addColorStop() {} };
+    }, createLinearGradient() {
+      return { addColorStop() {} };
+    },
+    fillText() {}, globalAlpha: 1, font: "", fillStyle: "", strokeStyle: "", lineWidth: 1,
+  }),
+  addEventListener() {}, setPointerCapture() {},
+};
+globalThis.window = {
+  innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
+  location: { origin: "http://127.0.0.1:PORT", search: "" },
+  addEventListener() {}, STARBITRAGE_BACKEND_URL: undefined,
+};
+globalThis.document = {
+  getElementById: (id) => (id === "orrery" ? canvasStub : stubEl(id)),
+  createElement: () => stubEl("tmp-" + Math.random()),
+  body: { classList: { add() {}, remove() {}, toggle() {} } },
+  readyState: "complete",
+  addEventListener() {},
+};
+globalThis.requestAnimationFrame = () => {};
+
+const { pathToFileURL } = await import("node:url");
+const app = await import(pathToFileURL(process.argv[2]).href);
+const m = await import(pathToFileURL(process.argv[3]).href);
 const results = [];
-function check(label, ok, detail) {
-  results.push({ label, ok, detail: detail ?? "" });
-}
+function check(label, ok, detail) { results.push({ label, ok, detail: detail ?? "" }); }
+const fetchJson = async (p) => {
+  const r = await fetch("http://127.0.0.1:PORT" + p);
+  if (!r.ok) throw new Error(p + " -> " + r.status);
+  return r.json();
+};
 
-// B1: galaxy unpack.
-const gal = fixture.galaxy;
-const systems = Array.isArray(gal?.systems) ? gal.systems : [];
-check("galaxy-wrapper", systems.length === 1 && typeof gal.server_unix_ms === "number");
-const sys0 = systems[0];
-check("galaxy-position-object",
-  typeof sys0.position?.x === "number" &&
-  typeof sys0.position?.arm_index === "number");
-check("galaxy-scores-object",
-  typeof sys0.scores?.overall === "number" && typeof sys0.scores?.label === "string");
+(async () => {
+  // ---- loadAll consumes the REAL /api/v1/galaxy ----
+  await app.loadAll();
+  const s0 = app.state.systems[0];
+  check("loadAll-count", app.state.systems.length === 1);
+  check("loadAll-arm_index", Number.isFinite(s0.position.arm_index));
+  check("loadAll-scores-object", typeof s0.scores.overall === "number" && typeof s0.scores.label === "string");
 
-// B2: nav state machine over the REAL detail payload.
-const detail = fixture.detail;
-let nav = m.createNavState();
-nav = m.selectStar(nav, sys0.system_id, sys0.name);
-check("t1", nav.tier === m.TIER.STAR_SYSTEM && nav.watchedSystemId === sys0.system_id);
+  // ---- Tier 0 -> drawGalaxy -> hover -> click star -> Tier 1 ----
+  app.drawGalaxy(1_798_301_234_567);
+  const sys = app.state.systemsById.get(s0.system_id);
+  // Compute the same projection app.js uses (camera defaults: scale=fit).
+  const scale = (Math.min(1280, 800) * 0.4) / m.GALAXY_RADIUS;
+  const ct = Math.cos(0.45), st_ = Math.sin(0.45);
+  const yP = sys.position.y * ct - sys.position.z * st_;
+  const px = 1280 / 2 + sys.position.x * scale;
+  const py = 800 / 2 + yP * scale;
+  const starHit = app.hitTest(px, py);
+  check("tier0-star-hit", starHit?.kind === "system", JSON.stringify(starHit));
+  app.hover({ clientX: px, clientY: py });
+  check("tier0-hover-tooltip", !stubEl("tooltip").hidden && stubEl("tooltip").innerHTML.includes("ProbeStar"));
+  await app.click({ clientX: px, clientY: py });
+  check("tier1", app.state.nav.tier === m.TIER.STAR_SYSTEM && app.state.selectedSystem === s0.system_id);
 
-// Find a satellite-bearing planet from the REAL payload.
-const withSub = (detail.planets || []).find(
-  (p) => (p.sub_orbital_bodies || []).length > 0
-);
-const bare = (detail.planets || []).find(
-  (p) => (p.sub_orbital_bodies || []).length === 0
-);
-if (bare) {
-  // Tier 1 -> Tier 3 bypass (satellite-free).
-  const bypass = m.selectOrbitalBody({ ...nav }, { name: "Bare", hasSubOrbital: false });
-  check("bare-bypass", bypass.tier === m.TIER.LEAF && bypass.breadcrumb.length === 3);
-}
-if (withSub) {
-  const t2 = m.selectOrbitalBody({ ...nav }, { name: "WithSub", hasSubOrbital: true });
-  check("t2", t2.tier === m.TIER.PLANETARY_SYSTEM);
-  const t3 = m.selectSubOrbitalBody({ ...t2 }, "Leaf");
-  check("t2-leaf", t3.tier === m.TIER.LEAF);
-  // Unwind: Tier 3 -> Tier 2 preserves selections (the app.js fix).
-  let up = m.stepUp({ ...t3 });
-  check("up-t2", up.tier === m.TIER.PLANETARY_SYSTEM && up.breadcrumb.length === 3);
-  up = m.stepUp(up);
-  check("up-t1", up.tier === m.TIER.STAR_SYSTEM && up.watchedSystemId === sys0.system_id);
-  up = m.stepUp(up);
-  check("up-t0", up.tier === m.TIER.GALAXY && up.watchedSystemId === null);
-}
+  // ---- Tier 1 -> drawStarSystem -> broad hover sweep (zero TypeError) ----
+  let hoverErr = null;
+  try {
+    await app.drawStarSystem(1_798_301_234_567);
+    for (let i = 0; i < 60; i++) {
+      app.hover({ clientX: 40 + i * 20, clientY: 400 });
+    }
+  } catch (e) { hoverErr = String(e); }
+  check("tier1-hover-no-throw", hoverErr === null, hoverErr);
 
-// B3: REAL orbital params drive moon motion (no fabricated genomes).
-const moonSub = (detail.planets || [])
-  .flatMap((p) => p.sub_orbital_bodies || [])
-  .find((s) => s.body_type === "Moon");
-if (moonSub) {
-  const st = m.keplerOrbitPosition2d(
-    moonSub.a_m_rp, moonSub.e_m, moonSub.period_days,
-    moonSub.m0_rad, moonSub.omega_rad, 1_798_301_234_567
+  // Real detail payload: find the ring+moon planet.
+  const detail = await fetchJson("/api/v1/systems/" + s0.system_id);
+  const withSubIdx = detail.planets.findIndex(
+    (p2) => (p2.sub_orbital_bodies || []).some((b) => b.body_type === "Moon") &&
+             (p2.sub_orbital_bodies || []).some((b) => b.body_type === "Ring segment")
   );
-  check("moon-real-params",
-    Number.isFinite(st.x) && Number.isFinite(st.y) && !Number.isNaN(st.x));
-}
-const ringSub = (detail.planets || [])
-  .flatMap((p) => p.sub_orbital_bodies || [])
-  .find((s) => s.body_type === "Ring segment");
-if (ringSub) {
-  check("ring-real-params",
-    Number.isFinite(ringSub.r_inner_rp) &&
-    ringSub.r_outer_rp > ringSub.r_inner_rp &&
-    ringSub.r_outer_rp <= 3.21,
-    "inner=" + ringSub.r_inner_rp + " outer=" + ringSub.r_outer_rp);
-}
+  check("detail-has-ring-moon-planet", withSubIdx >= 0);
+  const planet = detail.planets[withSubIdx];
+  const moonSub = planet.sub_orbital_bodies.find((b) => b.body_type === "Moon");
+  check("detail-moon-a-m-rp", Number.isFinite(moonSub.a_m_rp), JSON.stringify(moonSub));
+  const ring = planet.sub_orbital_bodies.find((b) => b.body_type === "Ring segment");
+  check("detail-ring-bounds", Number.isFinite(ring.r_inner_rp) && ring.r_outer_rp > ring.r_inner_rp && ring.r_outer_rp <= 3.21, JSON.stringify(ring));
+  check("detail-lineage", detail.genesis_lineage && typeof detail.genesis_lineage.cert_strength === "string");
 
-// Zero NaN/TypeError across the whole fixture (recursively).
-const bad = JSON.stringify(fixture).match?.(/NaN|Infinity|undefined/g) ?? [];
-check("zero-nan", (Array.isArray(bad) ? bad : []).length === 0);
+  // ---- Click the ring+moon planet -> Tier 2 ----
+  // (scan the live hit registry for the orbital-body shape)
+  const reg = app.hitRegistryEntries();
+  const planetShape = reg.find(
+    (e) => e.dispatch?.kind === "orbital-body" && e.dispatch.idx === withSubIdx
+  );
+  check("tier1-planet-registered", !!planetShape, JSON.stringify(reg.map((e) => e.dispatch)));
+  await app.click({ clientX: planetShape.mx, clientY: planetShape.my });
+  check("tier2", app.state.nav.tier === m.TIER.PLANETARY_SYSTEM, "tier=" + app.state.nav.tier);
 
-console.log(JSON.stringify(results));
-"#,
-    )
-    .expect("write driver");
+  // ---- Tier 2: moon NOT shadowed by ring; center = central-planet-leaf ----
+  await app.drawPlanetarySystem(1_798_301_234_567);
+  const reg2 = app.hitRegistryEntries();
+  const centerHit = app.hitTest(1280 / 2, 800 / 2);
+  check("tier2-center-hit", centerHit?.kind === "central-planet-leaf", JSON.stringify(centerHit));
+  const moonShape = reg2.find(
+    (e) => e.dispatch?.kind === "sub-orbital-body" &&
+      planet.sub_orbital_bodies[e.dispatch.subIdx]?.body_type === "Moon"
+  );
+  check("tier2-moon-registered", !!moonShape);
+  const moonHit = app.hitTest(moonShape.mx, moonShape.my);
+  check("tier2-moon-not-shadowed",
+    moonHit?.kind === "sub-orbital-body" &&
+      planet.sub_orbital_bodies[moonHit.subIdx]?.body_type === "Moon",
+    JSON.stringify(moonHit));
+
+  // ---- Click the moon -> Tier 3 Leaf + survey ----
+  await app.click({ clientX: moonShape.mx, clientY: moonShape.my });
+  check("tier3-moon-leaf", app.state.nav.tier === m.TIER.LEAF, "tier=" + app.state.nav.tier);
+  await app.renderSurvey();
+  const surveyHtml = stubEl("survey").innerHTML;
+  check("tier3-survey-sub-elements", surveyHtml.includes("SUB-ORBITAL"), surveyHtml.slice(0, 120));
+  check("tier3-survey-lineage", surveyHtml.includes("GENESIS LINEAGE"));
+
+  // ---- M13b kill: unwind Tier 3 -> Tier 2 PRESERVES selectedPlanetIdx ----
+  app.jumpTo(2);
+  check("m13b-unwind-keeps-planet",
+    app.state.nav.tier === m.TIER.PLANETARY_SYSTEM &&
+      app.state.selectedPlanetIdx !== null && app.state.selectedPlanetIdx !== undefined,
+    "planetIdx=" + app.state.selectedPlanetIdx);
+
+  // ---- Central planet -> Tier 3 leaf (R2-B1 click arm) ----
+  await app.drawPlanetarySystem(1_798_301_234_567);
+  const c2 = app.hitTest(1280 / 2, 800 / 2);
+  check("center-leaf-arm-reachable", c2?.kind === "central-planet-leaf");
+  await app.click({ clientX: 1280 / 2, clientY: 800 / 2 });
+  check("central-planet-leaf-arm", app.state.nav.tier === m.TIER.LEAF, "tier=" + app.state.nav.tier);
+
+  // ---- Unwind to Tier 1 (keeps selectedSystem) then Tier 0 ----
+  app.jumpTo(1);
+  check("unwind-t1-keeps-system",
+    app.state.nav.tier === m.TIER.STAR_SYSTEM && app.state.selectedSystem !== null,
+    "sys=" + app.state.selectedSystem);
+  app.jumpTo(0);
+  check("unwind-t0", app.state.nav.tier === m.TIER.GALAXY && app.state.nav.watchedSystemId === null);
+
+  // ---- Zero NaN across BOTH real payloads ----
+  const gal = await fetchJson("/api/v1/galaxy");
+  const bad = JSON.stringify([gal, detail]).match(/NaN|Infinity/g) ?? [];
+  check("zero-nan", bad.length === 0, String(bad));
+  console.log(JSON.stringify(results));
+})().catch((e) => { console.error(e); process.exit(1); });
+"#
+        .replace("PORT", &addr.port().to_string());
+
+    let driver_path = tmp.path().join("r2seam.mjs");
+    std::fs::write(&driver_path, driver).expect("write driver");
 
     let out = node()
-        .arg(driver.to_str().unwrap())
-        .arg(fixture_path.to_str().unwrap())
+        .arg(driver_path.to_str().unwrap())
+        .arg(repo_root().join("web/app.js").to_str().unwrap())
         .arg(repo_root().join("web/math.js").to_str().unwrap())
         .output()
         .expect("node");
     assert!(
         out.status.success(),
-        "seam driver failed: {}",
+        "r2 seam driver failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let results: Vec<serde_json::Value> =
@@ -925,13 +946,9 @@ console.log(JSON.stringify(results));
     for r in &results {
         assert!(
             r["ok"].as_bool().expect("ok"),
-            "seam case {} failed: {}",
+            "r2 seam case {} failed: {}",
             r["label"],
             r["detail"]
         );
     }
-    let _ = GalaxyRequest::SyncCatalog {
-        after_system_id: None,
-        limit: 0,
-    };
 }
