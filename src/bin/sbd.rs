@@ -5683,11 +5683,19 @@ fn execute_clock_probe(
     // ---- Local fast-path: this daemon hosts the system (Step 2 §4.3.1). ----
     if record.host_peer_id == identity.peer_id.to_string() {
         if let Ok(conn) = db.lock() {
-            let _ = touch_discovered_liveness(&conn, &cmd.system_id, true, now_ms);
+            // Minor 1 fix: emit the online event ONLY on an actual
+            // offline -> online transition (was_online == false).
+            let was_online = touch_discovered_liveness(&conn, &cmd.system_id, true, now_ms)
+                .unwrap_or(true);
+            if !was_online {
+                let _ = galaxy_events.send(GalaxyUiEvent::SystemOnline {
+                    system_id: cmd.system_id.clone(),
+                });
+            }
         }
-        let _ = galaxy_events.send(GalaxyUiEvent::SystemOnline {
-            system_id: cmd.system_id.clone(),
-        });
+        // WHY no fallthrough event on db-unavailable: without a liveness
+        // stamp there is no transition to narrate; the WS clock_sync from
+        // the verified attestation carries the state.
         let _ = cmd.reply.send(ClockProbeAnswer {
             online: true,
             host_unix_ms: Some(now_ms),
@@ -5712,7 +5720,11 @@ fn execute_clock_probe(
             .map(|i| i.supports_galaxy_v1_1())
             .unwrap_or(false)
     {
-        // Tier A/B: standing (or on-demand-circuit) connection to the host.
+        // Tier A: standing connection to the host.
+        leg = Some((target, 0));
+    } else if !routable_circuit_addrs(peer_manager, &target).is_empty() {
+        // Tier B (Minor 3 fix): the host holds a cached routable
+        // /p2p-circuit address — send_request's dial rides the circuit.
         leg = Some((target, 0));
     } else {
         // Tier C: bounded 1-hop mutual-peer forwarding — prefer favored /
@@ -5733,24 +5745,40 @@ fn execute_clock_probe(
                 ordinary.push(peer);
             }
         }
-        // WHY up to 2 relays: redundancy without amplification — each
-        // forwarded probe carries hop_limit 1 (consumed to 0 toward the
-        // target), and the first verified answer wins.
-        for relay in preferred.iter().chain(ordinary.iter()).take(2) {
-            leg = Some((*relay, 1));
-            break;
+        // WHY up to 2 relays (Minor 3 fix): redundancy without
+        // amplification — each forwarded probe carries hop_limit 1
+        // (consumed to 0 toward the target), and the first verified answer
+        // wins.  The old loop body had a dead unconditional `break` that
+        // only ever tried the first relay; this selects the top 2 DISTINCT
+        // relays (primary first; the OutboundFailure leg answers offline
+        // without re-send, keeping the hop budget bounded).
+        let relays: Vec<PeerId> = preferred
+            .iter()
+            .chain(ordinary.iter())
+            .copied()
+            .take(2)
+            .collect();
+        if let Some(&primary) = relays.first() {
+            leg = Some((primary, 1));
         }
     }
 
     let Some((via, hop_limit)) = leg else {
         // No >= 1.1.0 leg exists at all: offline target is normal (#7) —
         // never an error against any relay.
+        // Minor 1 fix: emit the offline event ONLY on an actual
+        // online -> offline transition (was_online == true).
+        let mut transitioned = true;
         if let Ok(conn) = db.lock() {
-            let _ = touch_discovered_liveness(&conn, &cmd.system_id, false, now_ms);
+            transitioned =
+                touch_discovered_liveness(&conn, &cmd.system_id, false, now_ms)
+                    .unwrap_or(false);
         }
-        let _ = galaxy_events.send(GalaxyUiEvent::SystemOffline {
-            system_id: cmd.system_id.clone(),
-        });
+        if transitioned {
+            let _ = galaxy_events.send(GalaxyUiEvent::SystemOffline {
+                system_id: cmd.system_id.clone(),
+            });
+        }
         let _ = cmd.reply.send(offline_answer(None));
         return;
     };
@@ -5801,6 +5829,8 @@ fn handle_galaxy_event(
     identity: &NodeIdentity,
     galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
     trusted_bootstrap_peer_ids: &[String],
+    // Minor 4 fix: live key-rotation records for host-ownership checks.
+    rotation_records: &[crypto::RotationRecord],
     swarm: &mut starbitrage::daemon::transport::SbSwarm,
 ) {
     use libp2p::request_response::{Event as RREvent, Message as RRMessage};
@@ -5878,11 +5908,13 @@ fn handle_galaxy_event(
                 }
                 GalaxyRequest::AnnounceSystem(announcement) => {
                     // Full cryptographic verification (TC-016-012/013 rules).
+                    // Minor 4 fix: pass the LIVE rotation records (host ==
+                    // genesis OR an attested rotation chain), never `&[]`.
                     let forged = matches!(
                         starbitrage::daemon::galaxy::verify_galaxy_announcement(
                             &announcement,
                             trusted_bootstrap_peer_ids,
-                            &[],
+                            rotation_records,
                         ),
                         Err(e) if format!("{e}").contains("signature")
                             || format!("{e}").contains("Sybil")
@@ -6157,22 +6189,31 @@ fn handle_system_probe_event(
                         // Zero-trust relay (TC-016-020/021 case 5): verify the
                         // nonce, the host key against the discovered row, and
                         // the Ed25519 signature under the clock domain.
-                        let host_pubkey_ok = match db.lock() {
+                        let (host_pubkey_ok, record_host_peer_id) = match db.lock() {
                             Ok(conn) => {
-                                starbitrage::daemon::galaxy::load_discovered_system(
+                                let row = starbitrage::daemon::galaxy::load_discovered_system(
                                     &conn, &system_id,
                                 )
                                 .ok()
-                                .flatten()
-                                .map(|row| row.host_node_pubkey == att.host_node_pubkey)
-                                .unwrap_or(false)
+                                .flatten();
+                                (
+                                    row.as_ref()
+                                        .map(|r| r.host_node_pubkey == att.host_node_pubkey)
+                                        .unwrap_or(false),
+                                    row.map(|r| r.host_peer_id).unwrap_or_default(),
+                                )
                             }
-                            Err(_) => false,
+                            Err(_) => (false, String::new()),
                         };
                         let nonce_ok = att.nonce == nonce;
                         let sig_ok =
                             starbitrage::daemon::galaxy::verify_clock_attestation(&att);
-                        if host_pubkey_ok && nonce_ok && sig_ok {
+                        // Minor 2 fix: the attestation must ALSO bind to the
+                        // exact system AND its recorded host (zero-trust relay,
+                        // TC-016-020/021 case 5).
+                        let field_binding_ok = att.system_id == system_id
+                            && att.host_peer_id == record_host_peer_id;
+                        if host_pubkey_ok && nonce_ok && sig_ok && field_binding_ok {
                             // NTP-style offset (Step 2 §4.3.6 / TC-016-019):
                             // rtt = t3 - t0; offset = host - (t0 + rtt/2);
                             // rtt > 10 s discards the noisy offset SAMPLE while
@@ -6183,18 +6224,23 @@ fn handle_system_probe_event(
                                 att.host_unix_ms,
                             );
                             if let Ok(conn) = db.lock() {
-                                let _ = starbitrage::daemon::galaxy::touch_discovered_liveness(
-                                    &conn,
-                                    &system_id,
-                                    true,
-                                    now_ms,
-                                );
+                                // Minor 1 fix: transition-only event.
+                                let was_online =
+                                    starbitrage::daemon::galaxy::touch_discovered_liveness(
+                                        &conn,
+                                        &system_id,
+                                        true,
+                                        now_ms,
+                                    )
+                                    .unwrap_or(true);
+                                if !was_online {
+                                    let _ = galaxy_events.send(
+                                        starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOnline {
+                                            system_id: system_id.clone(),
+                                        },
+                                    );
+                                }
                             }
-                            let _ = galaxy_events.send(
-                                starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOnline {
-                                    system_id: system_id.clone(),
-                                },
-                            );
                             let _ = galaxy_events.send(
                                 starbitrage::daemon::galaxy::GalaxyUiEvent::ClockSync {
                                     system_id: system_id.clone(),
@@ -6227,19 +6273,24 @@ fn handle_system_probe_event(
                         // TC-016-022: an offline target routed through a
                         // HEALTHY relay is normal (#7) — mark the system
                         // offline, NEVER penalize the relay.
+                        // Minor 1 fix: transition-only offline event.
                         if let Ok(conn) = db.lock() {
-                            let _ = starbitrage::daemon::galaxy::touch_discovered_liveness(
-                                &conn,
-                                &system_id,
-                                false,
-                                now_ms,
-                            );
+                            let was_online =
+                                starbitrage::daemon::galaxy::touch_discovered_liveness(
+                                    &conn,
+                                    &system_id,
+                                    false,
+                                    now_ms,
+                                )
+                                .unwrap_or(false);
+                            if was_online {
+                                let _ = galaxy_events.send(
+                                    starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
+                                        system_id: system_id.clone(),
+                                    },
+                                );
+                            }
                         }
-                        let _ = galaxy_events.send(
-                            starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
-                                system_id: system_id.clone(),
-                            },
-                        );
                         starbitrage::daemon::web::ClockProbeAnswer {
                             online: false,
                             host_unix_ms: None,
@@ -6298,19 +6349,24 @@ fn handle_system_probe_event(
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as i64;
+                // Minor 1 fix: transition-only offline event.
                 if let Ok(conn) = db.lock() {
-                    let _ = starbitrage::daemon::galaxy::touch_discovered_liveness(
-                        &conn,
-                        &system_id,
-                        false,
-                        now_ms,
-                    );
+                    let was_online =
+                        starbitrage::daemon::galaxy::touch_discovered_liveness(
+                            &conn,
+                            &system_id,
+                            false,
+                            now_ms,
+                        )
+                        .unwrap_or(false);
+                    if was_online {
+                        let _ = galaxy_events.send(
+                            starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
+                                system_id: system_id.clone(),
+                            },
+                        );
+                    }
                 }
-                let _ = galaxy_events.send(
-                    starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
-                        system_id: system_id.clone(),
-                    },
-                );
                 if let Some(reply) = web_reply {
                     let _ = reply.send(starbitrage::daemon::web::ClockProbeAnswer {
                         online: false,
@@ -8533,6 +8589,7 @@ fn handle_swarm_event(
                     identity,
                     galaxy_events,
                     trusted_bootstrap_peer_ids,
+                    rotation_records,
                     swarm,
                 );
             }

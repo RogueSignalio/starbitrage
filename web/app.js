@@ -95,8 +95,13 @@ async function fetchJson(path) {
 
 export async function loadAll() {
   state.meta = await fetchJson("/api/v1/meta");
-  state.systems = await fetchJson("/api/v1/galaxy");
+  // B1 fix: /api/v1/galaxy returns { server_unix_ms, systems: [...] }.
+  const gal = await fetchJson("/api/v1/galaxy");
+  state.systems = Array.isArray(gal?.systems) ? gal.systems : [];
   state.systemsById = new Map(state.systems.map((s) => [s.system_id, s]));
+  if (typeof gal?.server_unix_ms === "number") {
+    state.serverOffsetMs = gal.server_unix_ms - Date.now();
+  }
   fitGalaxy();
 }
 
@@ -109,16 +114,24 @@ function fitGalaxy() {
 
 export function connectEvents() {
   const url = M.eventSocketUrl(resolveBackend());
-  let retried = false;
+  // B2 fix: CONTINUOUS bounded exponential reconnect (1s -> 2s -> 4s -> 8s
+  // cap), resetting on every successful open — not a one-shot retry.
+  let retryDelayMs = 1000;
   const open = () => {
     state.ws = new WebSocket(url);
-    state.ws.onopen = () => setLink(true);
+    state.ws.onopen = () => {
+      retryDelayMs = 1000; // reset the ladder on success
+      setLink(true);
+      // Re-assert the current watch after a reconnect.
+      if (state.nav.watchedSystemId !== null) {
+        watchSystem(state.nav.watchedSystemId);
+      }
+    };
     state.ws.onclose = () => {
       setLink(false);
-      if (!retried) {
-        retried = true;
-        setTimeout(open, 2000);
-      }
+      const delay = retryDelayMs;
+      retryDelayMs = Math.min(8000, retryDelayMs * 2);
+      setTimeout(open, delay);
     };
     state.ws.onmessage = (ev) => {
       let data;
@@ -207,7 +220,8 @@ function logUniverse(event) {
 
 async function refreshGalaxy() {
   try {
-    state.systems = await fetchJson("/api/v1/galaxy");
+    const gal = await fetchJson("/api/v1/galaxy");
+    state.systems = Array.isArray(gal?.systems) ? gal.systems : [];
     state.systemsById = new Map(state.systems.map((s) => [s.system_id, s]));
   } catch {
     // The galaxy stays rendered from the last good fetch.
@@ -238,13 +252,23 @@ function renderBreadcrumb() {
 }
 
 function jumpTo(i) {
-  state.selectedSystem = null;
-  state.selectedPlanetIdx = null;
-  state.selectedSubIdx = null;
+  // B2 fix: preserve ancestor selections while unwinding — stepping up
+  // from a leaf to Tier 2 keeps selectedSystem + selectedPlanetIdx, and
+  // Tier 2 -> Tier 1 keeps selectedSystem. Only reaching Tier 0 clears.
   state.nav = M.jumpToBreadcrumb(state.nav, i);
   if (state.nav.tier === M.TIER.GALAXY) {
+    state.selectedSystem = null;
+    state.selectedPlanetIdx = null;
+    state.selectedSubIdx = null;
     fitGalaxy();
     watchSystem(null);
+  } else if (state.nav.tier === M.TIER.STAR_SYSTEM) {
+    state.selectedPlanetIdx = null;
+    state.selectedSubIdx = null;
+    // selectedSystem preserved: Tier 1 renders this system's orrery.
+  } else if (state.nav.tier === M.TIER.PLANETARY_SYSTEM) {
+    state.selectedSubIdx = null;
+    // selectedSystem + selectedPlanetIdx preserved.
   }
   syncHud();
 }
@@ -263,6 +287,10 @@ export function selectStarSystem(systemId) {
   state.selectedSubIdx = null;
   setAnomaly(sys.online === false);
   watchSystem(systemId);
+  // B2 fix: fire an IMMEDIATE /clock probe on system entry so the clock
+  // offset initializes right away instead of waiting for the first 30s
+  // periodic probe.
+  probeClockOnce(systemId);
   // Frame the star system.
   state.camera.scale = Math.min(W(), H()) / 6;
   state.camera.cx = 0;
@@ -270,10 +298,23 @@ export function selectStarSystem(systemId) {
   syncHud();
 }
 
-export function selectOrbitalBody(idx) {
-  const sys = currentSystemDetail();
+async function probeClockOnce(systemId) {
+  try {
+    const clock = await fetchJson(`/api/v1/systems/${systemId}/clock`);
+    if (clock && typeof clock.clock_offset_ms === "number") {
+      state.clock.targetOffsetMs = clock.clock_offset_ms;
+    }
+  } catch {
+    // Offline or unavailable: the periodic probe and WS events resync.
+  }
+}
+
+export async function selectOrbitalBody(idx) {
+  // B2 fix: currentSystemDetail is async — AWAIT it (indexing a Promise
+  // throws TypeError and kills the drill-down).
+  const sys = await currentSystemDetail();
   if (!sys) return;
-  const planet = sys.planets[idx];
+  const planet = sys.planets?.[idx];
   if (!planet) return;
   state.selectedPlanetIdx = idx;
   const hasSub = (planet.sub_orbital_bodies || []).length > 0;
@@ -407,6 +448,7 @@ function drawGalaxy(tMs) {
     const p = worldToScreen(sys.position.x, sys.position.y, sys.position.z);
     if (p.px < -20 || p.px > W() + 20 || p.py < -20 || p.py > H() + 20) continue;
     drawSystemSprite(sys, p.px, p.py, tMs);
+    registerHit(p.px, p.py, 14, { kind: "system", sys });
   }
 
   // Genesis ceremony beams (AC5).
@@ -551,6 +593,9 @@ async function drawStarSystem(tMs) {
   const cx = W() / 2;
   const cy = H() / 2;
 
+  // B2 fix: register the star (and companion) as clickable leaf bodies.
+  registerHit(cx, cy, 16, { kind: "star-leaf" });
+
   // AU guide rings + habitable-zone band.
   ctx.strokeStyle = "rgba(240, 242, 250, 0.10)";
   ctx.font = "9px ui-monospace, monospace";
@@ -608,6 +653,22 @@ async function drawStarSystem(tMs) {
   // Planets: true eccentric Kepler ellipses rotated by omega_rad.
   (sys.planets || []).forEach((p, idx) => {
     drawPlanetOrbit(sys, p, idx, cx, cy, tMs);
+  });
+
+  // B2 fix: register every planet/belt at its LIVE rendered position.
+  // WHY a second pass: drawPlanetOrbit computes positions internally;
+  // recompute cheaply here (the same pure math) for the hit shapes.
+  (sys.planets || []).forEach((p, idx) => {
+    const e = p.orbital_eccentricity ?? 0;
+    const aPx = logAU(p.orbital_radius_au ?? 1);
+    const t = state.lapsedPreview ? tMs * state.timeScale : tMs;
+    const s = M.keplerOrbitPosition2d(
+      aPx, e, p.orbital_period_days ?? 365.25, p.m0_rad ?? 0, p.omega_rad ?? 0, t
+    );
+    const px = cx + s.x;
+    const py2 = cy + s.y;
+    const pr = Math.max(2.5, Math.log10(1 + (p.radius_earth ?? 1)) * 6);
+    registerHit(px, py2, Math.max(10, pr + 6), { kind: "orbital-body", idx });
   });
 }
 
@@ -705,6 +766,9 @@ async function drawPlanetarySystem(tMs) {
   const cy = H() / 2;
   const pr = Math.min(W(), H()) * 0.16;
 
+  // B2 fix: the central planet disc is a clickable leaf.
+  registerHit(cx, cy, pr + 6, { kind: "central-planet-leaf" });
+
   // Central rotating planet: shading by type, axial tilt axis.
   const t = state.lapsedPreview ? tMs * state.timeScale : tMs;
   const spin = (t / (86_400_000 * (planet.rotation_period_hours ?? 24) / 24)) % 1;
@@ -750,35 +814,40 @@ async function drawPlanetarySystem(tMs) {
   ctx.stroke();
   ctx.restore();
 
-  // Roche-zone concentric ring bands (from the server ring geometry).
+  // Roche-zone concentric ring bands — B3 fix: AUTHORITATIVE genome-derived
+  // geometry from the API (r_inner_rp / r_outer_rp / tau), never fabricated.
+  let ringVisual = 0;
   for (const [si, sub] of (planet.sub_orbital_bodies || []).entries()) {
     if (sub.body_type !== "Ring segment") continue;
-    const ring = ringFor(planet, si);
-    if (!ring) continue;
+    const innerRp = sub.r_inner_rp ?? M.RING_INNER_EDGE_RP;
+    const outerRp = sub.r_outer_rp ?? innerRp + 0.28;
+    const tau = sub.tau ?? 0.45;
+    const mid = (innerRp + (outerRp - innerRp) / 2);
+    const rx = Math.max(pr * 1.15, mid * pr * 0.18);
     ctx.save();
-    ctx.globalAlpha = Math.min(0.85, Math.max(0.15, ring.tau));
+    ctx.globalAlpha = Math.min(0.85, Math.max(0.15, tau));
     ctx.strokeStyle = "rgba(240, 242, 250, 0.9)";
     ctx.beginPath();
-    ctx.ellipse(
-      cx, cy,
-      (ring.innerRp + (ring.outerRp - ring.innerRp) / 2) * pr * 0.18,
-      ((ring.innerRp + (ring.outerRp - ring.innerRp) / 2) * pr * 0.18) * 0.35,
-      -0.4, 0, M.TAU
-    );
+    ctx.ellipse(cx, cy, rx, rx * 0.35, -0.4, 0, M.TAU);
     ctx.stroke();
     ctx.restore();
+    registerHit(cx, cy, rx, { kind: "sub-orbital-body", subIdx: si });
+    ringVisual += 1;
   }
 
-  // Real-time Keplerian moons.
+  // Real-time Keplerian moons — B3 fix: AUTHORITATIVE genome-derived lunar
+  // orbital elements from the API (a_m_rp / e_m / m0_rad / omega_rad /
+  // period_days), never a fabricated JS hash genome.
+
   for (const [si, sub] of (planet.sub_orbital_bodies || []).entries()) {
     if (sub.body_type !== "Moon") continue;
-    // Tier-2 moon placement: rank among moons of this planet.
-    const moonIdx = countMoonsBefore(planet, si);
-    const mState = M.moonOrbitAt(
-      moonGenome(planet, si), moonIdx,
-      planet.mass_earth ?? 1, planet.radius_earth ?? 1, t
-    );
-    const mScale = pr / Math.max(1, mState.aMRp) * 3.2;
+    const aMRp = sub.a_m_rp ?? M.MOON_MIN_SEMI_MAJOR_AXIS_RP;
+    const e = sub.e_m ?? 0;
+    const m0 = sub.m0_rad ?? 0;
+    const omega = sub.omega_rad ?? 0;
+    const periodDays = sub.period_days ?? 7;
+    const mState = M.keplerOrbitPosition2d(aMRp, e, periodDays, m0, omega, t);
+    const mScale = pr / Math.max(1, aMRp) * 3.2;
     const mx = cx + mState.x * mScale;
     const my = cy + mState.y * mScale;
     ctx.fillStyle = "#dce5ff";
@@ -787,42 +856,20 @@ async function drawPlanetarySystem(tMs) {
     ctx.fill();
     ctx.strokeStyle = "rgba(240, 242, 250, 0.14)";
     ctx.beginPath();
-    ctx.ellipse(cx, cy, mState.aMRp * mScale, mState.aMRp * mScale * 0.35, -0.4, 0, M.TAU);
+    ctx.ellipse(cx, cy, aMRp * mScale, aMRp * mScale * 0.35, -0.4, 0, M.TAU);
     ctx.stroke();
+    registerHit(mx, my, 10, { kind: "sub-orbital-body", subIdx: si });
   }
 }
 
-function ringFor(planet, subIdx) {
-  // Ring geometry re-derivation is server-side; the client approximates
-  // from the sub-body order for rendering (authoritative: survey card).
-  const rings = (planet.sub_orbital_bodies || []).filter(
-    (s) => s.body_type === "Ring segment"
-  );
-  const rank = rings.indexOf(planet.sub_orbital_bodies[subIdx]);
-  return {
-    innerRp: M.RING_INNER_EDGE_RP + rank * M.RING_RANK_STEP_RP,
-    outerRp: M.RING_INNER_EDGE_RP + rank * M.RING_RANK_STEP_RP + 0.28,
-    tau: 0.45,
-  };
-}
+// B3 fix: ringFor / moonGenome / countMoonsBefore were FABRICATION
+// placeholders (hardcoded ring geometry + a JS string-hash pseudo-genome).
+// They are deleted: the Tier-2 renderer consumes the AUTHORITATIVE
+// genome-derived API fields (r_inner_rp / r_outer_rp / tau / a_m_rp /
+// e_m / m0_rad / omega_rad / period_days) directly.
 
-function countMoonsBefore(planet, subIdx) {
-  let n = 0;
-  for (let i = 0; i < subIdx; i++) {
-    if (planet.sub_orbital_bodies[i]?.body_type === "Moon") n++;
-  }
-  return n;
-}
-
-function moonGenome(planet, subIdx) {
-  // Deterministic pseudo-genome for the moon's orbit phase — the server
-  // carries authoritative m0/omega; this keeps Tier-2 motion deterministic.
-  const seed = `${state.nav.watchedSystemId}:${state.selectedPlanetIdx}:${subIdx}`;
-  let h = 0;
-  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) & 0xffff;
-  return [0].concat(Array(15).fill(0)).concat([h & 0xff, (h >> 8) & 0xff], Array(8).fill(0));
-}
-
+// ---------------------------------------------------------------------------
+// Tier 0 — Galaxy
 // ---------------------------------------------------------------------------
 // Terminal leaf — survey card
 // ---------------------------------------------------------------------------
@@ -871,7 +918,8 @@ async function renderSurvey() {
   } else {
     bits.push(
       dl([
-        ["SPECTRAL", `${sys.spectral_class ?? "—"} (${sys.spectral_name ?? ""})`],
+        // B2 fix: the detail payload nests spectral fields under `star`.
+        ["SPECTRAL", `${sys.star?.spectral_class ?? "—"} (${sys.star?.spectral_name ?? ""})`],
         ["MASS", `${sys.star?.mass_solar ?? "—"} M☉`],
         ["LUMINOSITY", `${sys.star?.luminosity_solar ?? "—"} L☉`],
         ["AGE", `${sys.star?.age_myr ?? "—"} Myr`],
@@ -896,6 +944,22 @@ async function renderSurvey() {
         ["MASS", `${sub.mass_earth ?? "—"} M⊕`],
         ["RADIUS", `${sub.radius_earth ?? "—"} R⊕`],
         ["TIDALLY LOCKED", sub.tidally_locked ? "YES" : "NO"],
+      ])
+    );
+    // B2 fix: moons/rings carry their own 54-element survey.
+    if (Array.isArray(sub.elements)) {
+      bits.push(`<h3>ELEMENTAL SURVEY (SUB-ORBITAL)</h3>`);
+      bits.push(renderElements(sub.elements));
+    }
+  }
+  // B3 fix: genesis lineage (cert strength + commit time + providers).
+  if (sys.genesis_lineage) {
+    bits.push(`<h3>GENESIS LINEAGE</h3>`);
+    bits.push(
+      dl([
+        ["CERT STRENGTH", sys.genesis_lineage.cert_strength ?? "—"],
+        ["COMMIT TIME", sys.genesis_lineage.created_at ?? "—"],
+        ["PROVIDERS", (sys.genesis_lineage.provider_systems || []).length],
       ])
     );
   }
@@ -926,6 +990,127 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
   );
+}
+
+// ---------------------------------------------------------------------------
+// Terminal Leaf renderer (B2 fix): all 5 leaf kinds — Star, Planet, Moon,
+// RingSegment, AsteroidBelt — plus the survey card sync.
+// ---------------------------------------------------------------------------
+
+async function drawLeafObject(tMs) {
+  const sys = await currentSystemDetail();
+  ctx.fillStyle = "#03050a";
+  ctx.fillRect(0, 0, W(), H());
+  if (!sys) return;
+  const cx = W() / 2;
+  const cy = H() / 2;
+
+  const crumb = state.nav.breadcrumb[state.nav.breadcrumb.length - 1];
+  const leafLabel = crumb?.label ?? sys.name;
+
+  // WHICH leaf kind are we on?
+  if (state.selectedPlanetIdx === null || state.selectedPlanetIdx === undefined) {
+    // Star leaf (or belt reached via the Tier-1 bypass with no index —
+    // the star itself).
+    const starColor = spectralColor(sys.star?.spectral_class ?? "G");
+    const glow = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.min(W(), H()) * 0.22);
+    glow.addColorStop(0, hexAlpha(starColor, 0.95));
+    glow.addColorStop(1, hexAlpha(starColor, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.min(W(), H()) * 0.22, 0, M.TAU);
+    ctx.fill();
+    ctx.fillStyle = starColor;
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.min(W(), H()) * 0.07, 0, M.TAU);
+    ctx.fill();
+  } else {
+    const planet = sys.planets[state.selectedPlanetIdx];
+    if (planet) {
+      const t = state.lapsedPreview ? tMs * state.timeScale : tMs;
+      const sub = planet.sub_orbital_bodies?.[state.selectedSubIdx ?? -1];
+
+      if (planet.body_type === "Asteroid belt") {
+        // Asteroid belt leaf: a wide particle band close-up.
+        for (let k = 0; k < 400; k++) {
+          const jitter = (Math.sin(k * 12.9898) * 43758.5453) % 1;
+          const ang = (k / 400) * M.TAU + (t / 86_400_000) % M.TAU;
+          const rad = Math.min(W(), H()) * (0.18 + Math.abs(jitter) * 0.24);
+          ctx.fillStyle = "rgba(138, 127, 106, 0.75)";
+          ctx.fillRect(
+            cx + rad * Math.cos(ang),
+            cy + rad * 0.35 * Math.sin(ang),
+            1.6, 1.6
+          );
+        }
+      } else if (sub && sub.body_type === "Moon") {
+        // Moon leaf close-up (cratered / tidally heated shading).
+        const mr = Math.min(W(), H()) * 0.14;
+        const grad = ctx.createRadialGradient(
+          cx - mr * 0.3, cy - mr * 0.3, mr * 0.2, cx, cy, mr
+        );
+        const heat = sub.tidal_heating ?? 0;
+        grad.addColorStop(0, heat > 50 ? "#ffb090" : "#cfc9be");
+        grad.addColorStop(1, "#6e685e");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, mr, 0, M.TAU);
+        ctx.fill();
+      } else if (sub && sub.body_type === "Ring segment") {
+        // Ring segment leaf: a full-width particle band.
+        const innerRp = sub.r_inner_rp ?? M.RING_INNER_EDGE_RP;
+        const outerRp = sub.r_outer_rp ?? innerRp + 0.28;
+        const tau = sub.tau ?? 0.45;
+        for (let k = 0; k < 600; k++) {
+          const jitter = (Math.sin(k * 12.9898) * 43758.5453) % 1;
+          const r = Math.min(W(), H()) * (0.2 + Math.abs(jitter) * 0.14);
+          const ang = (k / 600) * M.TAU + (t / 86_400_000) % M.TAU;
+          ctx.fillStyle = `rgba(240, 242, 250, ${Math.min(0.9, tau)})`;
+          ctx.fillRect(
+            cx + r * Math.cos(ang),
+            cy + r * 0.3 * Math.sin(ang),
+            1.4, 1.4
+          );
+        }
+      } else {
+        // Planet leaf close-up: reuse the Tier-2 shading language.
+        const pr = Math.min(W(), H()) * 0.18;
+        const grad = ctx.createRadialGradient(
+          cx - pr * 0.3, cy - pr * 0.3, pr * 0.2, cx, cy, pr
+        );
+        if (planet.body_type === "Gas giant" || planet.body_type === "Ice giant") {
+          grad.addColorStop(0, "#e8d9b0");
+          grad.addColorStop(0.55, "#c7a97e");
+          grad.addColorStop(1, "#7d6b4d");
+        } else if (planet.body_type === "Ocean world") {
+          grad.addColorStop(0, "#9fd4ff");
+          grad.addColorStop(1, "#2a5f8f");
+        } else {
+          grad.addColorStop(0, "#b9b2a6");
+          grad.addColorStop(1, "#6e685e");
+        }
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, pr, 0, M.TAU);
+        ctx.fill();
+        if (planet.body_type === "Gas giant" || planet.body_type === "Ice giant") {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, pr, 0, M.TAU);
+          ctx.clip();
+          for (let b = -3; b <= 3; b++) {
+            ctx.fillStyle = `rgba(60, 45, 25, ${0.16 + 0.05 * Math.abs(b)})`;
+            ctx.fillRect(cx - pr, cy + b * pr * 0.22, pr * 2, pr * 0.1);
+          }
+          ctx.restore();
+        }
+      }
+    }
+  }
+  // Leaf label.
+  ctx.fillStyle = "rgba(240, 242, 250, 0.75)";
+  ctx.font = "11px ui-monospace, monospace";
+  ctx.fillText(leafLabel.toUpperCase(), 16, H() - 40);
 }
 
 // ---------------------------------------------------------------------------
@@ -966,12 +1151,19 @@ canvas.addEventListener(
   { passive: false }
 );
 
+// Live screen-space registry filled by the tier renderers each frame —
+// hit-testing reads the ACTUAL rendered positions, never recomputes them.
+const hitRegistry = { entries: [] };
+
+function registerHit(mx, my, radius, dispatch) {
+  hitRegistry.entries.push({ mx, my, radius, dispatch });
+}
+
 function hitTest(mx, my) {
-  if (state.nav.tier === M.TIER.GALAXY) {
-    for (const sys of state.systems) {
-      if (!passesFilters(sys)) continue;
-      const p = worldToScreen(sys.position.x, sys.position.y, sys.position.z);
-      if (Math.hypot(p.px - mx, p.py - my) < 14) return { kind: "system", sys };
+  // B2 fix: hit-test EVERY interactive tier from the live registry.
+  for (const e of hitRegistry.entries) {
+    if (Math.hypot(e.mx - mx, e.my - my) <= e.radius) {
+      return { kind: e.dispatch.kind, ...e.dispatch };
     }
   }
   return null;
@@ -997,11 +1189,36 @@ function hover(ev) {
   tip.classList.add("glass-card");
 }
 
-function click(ev) {
+async function click(ev) {
   const hit = hitTest(ev.clientX, ev.clientY);
-  if (hit && hit.kind === "system") {
-    selectStarSystem(hit.sys.system_id);
+  if (!hit) return;
+  switch (hit.kind) {
+    case "system":
+      selectStarSystem(hit.sys.system_id);
+      break;
+    case "orbital-body":
+      await selectOrbitalBody(hit.idx);
+      break;
+    case "sub-orbital-body":
+      selectSubOrbitalBody(hit.subIdx);
+      break;
+    case "star-leaf":
+      jumpToLeafStar();
+      break;
+    default:
+      break;
   }
+}
+
+function jumpToLeafStar() {
+  // Tier 1 -> star leaf: breadcrumb entry without a planet.
+  state.nav = M.selectOrbitalBody(
+    { ...state.nav },
+    { name: state.nav.breadcrumb[state.nav.breadcrumb.length - 1]?.label ?? "STAR", hasSubOrbital: false }
+  );
+  state.selectedPlanetIdx = null;
+  state.selectedSubIdx = null;
+  syncHud();
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,23 +1250,29 @@ window.addEventListener("keydown", (ev) => {
 // ---------------------------------------------------------------------------
 
 let lastFrame = performance.now();
-function frame() {
+async function frame() {
   const now = performance.now();
   const dt = now - lastFrame;
   lastFrame = now;
   M.stepClockSlew(state.clock, dt);
   const tMs = nowMs();
 
+  // B2 fix: the hit registry is rebuilt EVERY frame from the live
+  // rendered positions (renderers register what they drew).
+  hitRegistry.entries.length = 0;
+
   switch (state.nav.tier) {
     case M.TIER.GALAXY:
       drawGalaxy(tMs);
       break;
     case M.TIER.STAR_SYSTEM:
-      drawStarSystem(tMs);
+      await drawStarSystem(tMs);
       break;
     case M.TIER.PLANETARY_SYSTEM:
+      await drawPlanetarySystem(tMs);
+      break;
     case M.TIER.LEAF:
-      drawPlanetarySystem(tMs);
+      await drawLeafObject(tMs);
       break;
   }
   requestAnimationFrame(frame);

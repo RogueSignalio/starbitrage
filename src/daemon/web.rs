@@ -26,7 +26,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -104,11 +103,14 @@ pub struct WebState {
     pub probe_tx: mpsc::UnboundedSender<ClockProbeCmd>,
     /// `web/*` CORS allowlist (from `Config.web.cors_origins`).
     pub cors_origins: Vec<String>,
-    /// Watched-system refcounts (WS subscription coalescing, TC-016-028).
-    watched: std::sync::Mutex<HashMap<String, usize>>,
-    /// Generation counter for periodic probe tasks (a stale task stops
-    /// itself when the generation moves past it).
-    watch_generation: AtomicU64,
+    /// Watched-system bookkeeping (WS subscription coalescing,
+    /// TC-016-028): system_id -> (refcount, generation).
+    ///
+    /// WHY per-system generation (Blocker #5 fix): a single process-wide
+    /// counter let unsubscribing system_B terminate system_A's active
+    /// 30 s periodic probe.  Each system carries its OWN generation so a
+    /// stale task for one system can never cancel another's.
+    watched: std::sync::Mutex<HashMap<String, (usize, u64)>>,
     /// Per-system single-flight probe locks (TC-016-026 step 4).
     probe_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Per-system latest answer + settle time (the 5 s coalescing window).
@@ -118,20 +120,28 @@ pub struct WebState {
 impl WebState {
     /// Increment the watch refcount for `system_id`; returns `true` when
     /// this call transitions it 0 -> 1 (the caller spawns the shared
-    /// periodic probe task).
+    /// periodic probe task for THIS system only).
     fn watch_inc(&self, system_id: &str) -> bool {
         let mut watched = self.watched.lock().expect("watched lock");
-        let count = watched.entry(system_id.to_string()).or_insert(0);
+        let (count, generation) = watched
+            .entry(system_id.to_string())
+            .or_insert((0, 0));
         *count += 1;
+        if *count == 1 {
+            // New watch: bump THIS system's generation so any stale task
+            // for the same id exits.
+            *generation += 1;
+        }
         *count == 1
     }
 
     /// Decrement the watch refcount; returns `true` when it hit 0 (the
-    /// caller stops the shared periodic probe task).
+    /// caller stops the shared periodic probe task — ONLY this system's;
+    /// other systems' generations are untouched).
     fn watch_dec(&self, system_id: &str) -> bool {
         let mut watched = self.watched.lock().expect("watched lock");
         match watched.get_mut(system_id) {
-            Some(count) => {
+            Some((count, _)) => {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     watched.remove(system_id);
@@ -150,19 +160,28 @@ impl WebState {
             .lock()
             .expect("watched lock")
             .get(system_id)
-            .copied()
+            .map(|(count, _)| *count)
             .unwrap_or(0)
     }
 
-    /// Bump the watch generation (a stale periodic task compares and exits).
-    fn next_watch_generation(&self) -> u64 {
-        self.watch_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1
+    /// The generation snapshot a freshly spawned periodic task compares
+    /// against (per-system, Blocker #5).
+    fn watch_generation_of(&self, system_id: &str) -> u64 {
+        self.watched
+            .lock()
+            .expect("watched lock")
+            .get(system_id)
+            .map(|(_, generation)| *generation)
+            .unwrap_or(0)
     }
 
-    fn current_watch_generation(&self) -> u64 {
-        self.watch_generation.load(std::sync::atomic::Ordering::SeqCst)
+    /// Bump THIS system's watch generation (a stale periodic task for this
+    /// system compares and exits; other systems are never affected).
+    fn bump_watch_generation(&self, system_id: &str) {
+        let mut watched = self.watched.lock().expect("watched lock");
+        if let Some((_, generation)) = watched.get_mut(system_id) {
+            *generation += 1;
+        }
     }
 
     /// The per-system single-flight async lock (clone the Arc, drop the
@@ -317,16 +336,47 @@ struct GalaxyRow {
     luminosity_solar: f64,
     is_binary: bool,
     orbital_slots: u64,
-    position: [f64; 4],
-    scores: [u8; 4],
-    score_label: &'static str,
+    /// Object form (Step 2 §5.2 / TC-016-026): x, y, z, arm_index, radius.
+    position: GalaxyRowPosition,
+    /// Object form (Step 2 §5.2): habitability, resources, strategic,
+    /// overall, label.
+    scores: GalaxyRowScores,
     cert_strength: String,
     online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_seen_online_at: Option<i64>,
     created_at: i64,
 }
 
-async fn api_galaxy(State(state): State<Arc<WebState>>) -> Json<Vec<GalaxyRow>> {
+/// Position sub-object (Step 2 §5.2 verbatim — arm_index included).
+#[derive(Serialize)]
+struct GalaxyRowPosition {
+    x: f64,
+    y: f64,
+    z: f64,
+    arm_index: i64,
+    radius: f64,
+}
+
+/// Scores sub-object (Step 2 §5.2 verbatim — label included).
+#[derive(Serialize)]
+struct GalaxyRowScores {
+    habitability: u8,
+    resources: u8,
+    strategic: u8,
+    overall: u8,
+    label: &'static str,
+}
+
+/// `/api/v1/galaxy` wrapper (Step 2 §5.2 / TC-V0100-E2E-03):
+/// `{ "server_unix_ms": i64, "systems": [GalaxyRow] }`.
+#[derive(Serialize)]
+struct GalaxyResponse {
+    server_unix_ms: i64,
+    systems: Vec<GalaxyRow>,
+}
+
+async fn api_galaxy(State(state): State<Arc<WebState>>) -> Json<GalaxyResponse> {
     // `candidate`/`discarded` rolls are absent by construction: only
     // verified committed systems are ever announced or upserted (Ruling 4A).
     let mut rows: Vec<GalaxyRow> = Vec::new();
@@ -342,9 +392,21 @@ async fn api_galaxy(State(state): State<Arc<WebState>>) -> Json<Vec<GalaxyRow>> 
                 "weak",
                 now_unix_ms() / 1000,
             );
-            let (x, y, z, _arm_index, radius) = match record {
-                Ok(r) => (r.x, r.y, r.z, r.arm_index, r.galactic_radius),
-                Err(_) => (0.0, 0.0, 0.0, 0, 0.0),
+            let position = match record {
+                Ok(r) => GalaxyRowPosition {
+                    x: r.x,
+                    y: r.y,
+                    z: r.z,
+                    arm_index: r.arm_index,
+                    radius: r.galactic_radius,
+                },
+                Err(_) => GalaxyRowPosition {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    arm_index: 0,
+                    radius: 0.0,
+                },
             };
             let scores = crate::genesis::reconstruct_system_from_genome(
                 &ann.name,
@@ -354,10 +416,14 @@ async fn api_galaxy(State(state): State<Arc<WebState>>) -> Json<Vec<GalaxyRow>> 
             .map(|sys| crate::scoring::score_system(&sys))
             .unwrap_or_else(|_| crate::scoring::score_system(&empty_system()));
             let system_id = ann.system_id.clone();
-            let last_seen = crate::daemon::galaxy::load_discovered_system(&conn, &system_id)
+            let stored = crate::daemon::galaxy::load_discovered_system(&conn, &system_id)
                 .ok()
-                .flatten()
-                .and_then(|r| r.last_seen_online_at);
+                .flatten();
+            let last_seen = stored.as_ref().and_then(|r| r.last_seen_online_at);
+            let cert_strength = stored
+                .as_ref()
+                .map(|r| r.cert_strength.clone())
+                .unwrap_or_else(|| "unknown".to_string());
             rows.push(GalaxyRow {
                 system_id,
                 name: ann.name.clone(),
@@ -369,32 +435,25 @@ async fn api_galaxy(State(state): State<Arc<WebState>>) -> Json<Vec<GalaxyRow>> 
                 luminosity_solar: star.luminosity_solar,
                 is_binary: star.is_binary,
                 orbital_slots: star.orbital_slots as u64,
-                position: [x, y, z, radius],
-                scores: [
-                    scores.habitability,
-                    scores.resources,
-                    scores.strategic,
-                    scores.overall,
-                ],
-                score_label: scores.label,
-                cert_strength: crate::daemon::galaxy::load_discovered_system(
-                    &conn,
-                    &ann.system_id,
-                )
-                .ok()
-                .flatten()
-                .map(|r| r.cert_strength)
-                .unwrap_or_else(|| "unknown".to_string()),
+                position,
+                scores: GalaxyRowScores {
+                    habitability: scores.habitability,
+                    resources: scores.resources,
+                    strategic: scores.strategic,
+                    overall: scores.overall,
+                    label: scores.label,
+                },
+                cert_strength,
                 online: last_seen.is_some(),
                 last_seen_online_at: last_seen,
                 created_at: ann.created_at,
             });
         }
     }
-    // NOTE: `arm_index` is carried inside `position` as a separate field on
-    // the wire (Step 2 §5.2 spells both; the 4-wide array holds x/y/z/radius
-    // and arm_index rides the wire via the extended object below).
-    Json(rows)
+    Json(GalaxyResponse {
+        server_unix_ms: now_unix_ms(),
+        systems: rows,
+    })
 }
 
 /// A minimal empty system for score fallback (reconstruction failure only).
@@ -444,6 +503,39 @@ async fn api_system(
     };
     let scores = crate::scoring::score_system(&system);
     let names = crate::naming::generate_derivative_names(&record.name, &system, None, None);
+    // Blocker #3 fix (AC5 / TC-016-026): genesis_lineage carries the
+    // cert strength, commit time, and the resolved provider star systems
+    // (provider_pubkeys -> known host coordinates) so the browser can
+    // render ceremony beams without any P2P plumbing.
+    let genesis_lineage = {
+        // The stored legitimacy proof names the providers.
+        let proof_providers: Vec<Vec<u8>> = match &record.certificate_json {
+            // WHY re-derive from the stored record: the DiscoveredSystemRecord
+            // already loaded provider_pubkeys_json at load time.
+            _ => serde_json::from_str::<Vec<String>>(&record.provider_pubkeys_json)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|hex_pk| hex::decode(hex_pk).ok())
+                .collect(),
+        };
+        let provider_systems = crate::daemon::galaxy::provider_system_positions(
+            &conn,
+            &proof_providers,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| serde_json::json!({
+            "system_id": p.system_id,
+            "name": p.name,
+            "position": p.position,
+        }))
+        .collect::<Vec<_>>();
+        serde_json::json!({
+            "cert_strength": record.cert_strength,
+            "created_at": record.first_discovered_at,
+            "provider_systems": provider_systems,
+        })
+    };
     let payload = serde_json::json!({
         "system_id": record.system_id,
         "name": record.name,
@@ -457,6 +549,7 @@ async fn api_system(
             "overall": scores.overall,
             "label": scores.label,
         },
+        "genesis_lineage": genesis_lineage,
         "derivative_names": names_json(&names),
         "liveness": {
             "online": record.last_seen_online_at.is_some(),
@@ -536,17 +629,22 @@ async fn probe_coalesced(
             let now_ms = now_unix_ms();
             // Stamp liveness offline + emit the transition event (the
             // daemon-side arms do the same on OutboundFailure/Unreachable).
+            // Minor 1 fix: transition-only offline event (was_online == true).
+            let mut transitioned = false;
             if let Ok(conn) = state.db.lock() {
-                let _ = crate::daemon::galaxy::touch_discovered_liveness(
+                transitioned = crate::daemon::galaxy::touch_discovered_liveness(
                     &conn,
                     system_id,
                     false,
                     now_ms,
-                );
+                )
+                .unwrap_or(false);
             }
-            let _ = state.galaxy_events.send(GalaxyUiEvent::SystemOffline {
-                system_id: system_id.to_string(),
-            });
+            if transitioned {
+                let _ = state.galaxy_events.send(GalaxyUiEvent::SystemOffline {
+                    system_id: system_id.to_string(),
+                });
+            }
             ClockProbeAnswer {
                 online: false,
                 host_unix_ms: None,
@@ -593,6 +691,9 @@ fn elements_json(elements: &[crate::physics::ElementPresence]) -> Vec<serde_json
                 "element_id": e.element_id,
                 "symbol": elem.map(|x| x.symbol).unwrap_or(""),
                 "name": elem.map(|x| x.name).unwrap_or(""),
+                // #16 Chunk 5 fix (Blocker #3): category + rarity per Step 2 §5.2.
+                "category": elem.map(|x| x.category).unwrap_or(""),
+                "rarity": elem.map(|x| x.rarity).unwrap_or(0),
                 "present": e.present,
                 "abundance": e.abundance,
                 "abundance_label": crate::physics::abundance_label(e.abundance),
@@ -603,6 +704,80 @@ fn elements_json(elements: &[crate::physics::ElementPresence]) -> Vec<serde_json
             })
         })
         .collect()
+}
+
+/// Sub-orbital JSON entry (Blocker #3 fix): carries the AUTHORITATIVE
+/// genome-derived lunar Keplerian orbital parameters (`physics::orbits`)
+/// on `Moon` entries and Roche-zone ring band geometry on `RingSegment`
+/// entries — using `moon_rank` / `ring_rank` exactly as `orbits.rs`
+/// defines them (0-based among each body kind on the parent planet).
+fn sub_orbital_json(
+    planet: &crate::genesis::planet::Planet,
+    m: &crate::genesis::moon::Moon,
+) -> serde_json::Value {
+    use crate::physics::orbits as orb;
+    match m.body_type {
+        crate::genesis::moon::SubOrbitalBodyType::Moon => {
+            // moon_rank = 0-based index among Moon entries on this planet.
+            let moon_rank = planet
+                .moons
+                .iter()
+                .filter(|x| x.body_type == crate::genesis::moon::SubOrbitalBodyType::Moon)
+                .take_while(|x| x.orbital_index != m.orbital_index || !std::ptr::eq(*x, m))
+                .count() as u32;
+            let a_m = orb::moon_semi_major_axis_rp(&m.raw_genome, moon_rank);
+            let e_m = orb::moon_eccentricity(&m.raw_genome);
+            let m0 = orb::moon_epoch_mean_anomaly(&m.raw_genome);
+            let omega = orb::moon_arg_of_periapsis(&m.raw_genome);
+            let period_days =
+                orb::moon_orbital_period_days(a_m, planet.radius_earth, planet.mass_earth);
+            serde_json::json!({
+                "orbital_index": m.orbital_index,
+                "body_type": m.body_type.name(),
+                "moon_rank": moon_rank,
+                // Authoritative genome-derived lunar Keplerian elements (AC6).
+                "a_m_rp": a_m,
+                "e_m": e_m,
+                "m0_rad": m0,
+                "omega_rad": omega,
+                "period_days": period_days,
+                "mass_earth": m.mass_earth,
+                "radius_earth": m.radius_earth,
+                "tidally_locked": m.tidally_locked,
+                "surface_temp_avg": m.surface_temp_avg,
+                "tidal_heating": m.tidal_heating,
+                "elements": elements_json(&m.elements),
+            })
+        }
+        crate::genesis::moon::SubOrbitalBodyType::RingSegment => {
+            // ring_rank = 0-based index among RingSegment entries on this planet.
+            let ring_rank = planet
+                .moons
+                .iter()
+                .filter(|x| x.body_type == crate::genesis::moon::SubOrbitalBodyType::RingSegment)
+                .take_while(|x| x.orbital_index != m.orbital_index || !std::ptr::eq(*x, m))
+                .count() as u32;
+            let band = orb::ring_band_geometry(
+                &m.raw_genome,
+                ring_rank,
+                planet.mass_earth,
+                planet.radius_earth,
+            );
+            serde_json::json!({
+                "orbital_index": m.orbital_index,
+                "body_type": m.body_type.name(),
+                "ring_rank": ring_rank,
+                // Authoritative genome-derived Roche-zone band geometry (AC6).
+                "r_inner_rp": band.inner_radius_rp,
+                "r_outer_rp": band.outer_radius_rp,
+                "tau": band.optical_depth,
+                "inner_edge_period_days": band.inner_edge_period_days,
+                "mass_earth": m.mass_earth,
+                "radius_earth": m.radius_earth,
+                "elements": elements_json(&m.elements),
+            })
+        }
+    }
 }
 
 fn planets_json(system: &crate::genesis::System) -> Vec<serde_json::Value> {
@@ -629,18 +804,12 @@ fn planets_json(system: &crate::genesis::System) -> Vec<serde_json::Value> {
                 "atmospheric_pressure": p.atmospheric_pressure,
                 "habitability_score": p.habitability_score,
                 "max_rings": p.max_rings,
-                "sub_orbital_bodies": p.moons.iter().map(|m| {
-                    serde_json::json!({
-                        "orbital_index": m.orbital_index,
-                        "body_type": m.body_type.name(),
-                        "mass_earth": m.mass_earth,
-                        "radius_earth": m.radius_earth,
-                        "tidally_locked": m.tidally_locked,
-                        "surface_temp_avg": m.surface_temp_avg,
-                        "tidal_heating": m.tidal_heating,
-                        "elements": elements_json(&m.elements),
-                    })
-                }).collect::<Vec<_>>(),
+                // Blocker #3 fix: every sub-orbital body carries its
+                // authoritative orbital (Moon) or band (RingSegment)
+                // parameters so the browser never fabricates geometry.
+                "sub_orbital_bodies": p.moons.iter()
+                    .map(|m| sub_orbital_json(p, m))
+                    .collect::<Vec<_>>(),
                 "elements": elements_json(&p.elements),
             })
         })
@@ -803,11 +972,16 @@ pub fn build_router(state: Arc<WebState>) -> axum::Router {
 // WebSocket (`/ws/v1/events`)
 // =============================================================================
 
-async fn ws_handler(upgrade: WebSocketUpgrade) -> Response {
+async fn ws_handler(
+    State(state): State<Arc<WebState>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    // Blocker #5 fix: the state rides axum's State extractor (no
+    // process-global registry — coexisting servers/tests never race).
     upgrade
         // TC-016-028: oversized frames are rejected/closed cleanly per client.
         .max_message_size(WS_MAX_MESSAGE_SIZE)
-        .on_upgrade(ws_client_loop)
+        .on_upgrade(move |socket| ws_client_loop(state, socket))
 }
 
 /// Per-client WS loop: sends `welcome`, coalesces `watch_system`
@@ -818,7 +992,7 @@ async fn ws_handler(upgrade: WebSocketUpgrade) -> Response {
 /// via the WATCHERS registry below (the upgrade callback cannot capture
 /// extractors).  In production `spawn_server` installs the state before any
 /// upgrade lands.
-async fn ws_client_loop(mut socket: WebSocket) {
+async fn ws_client_loop(state: Arc<WebState>, mut socket: WebSocket) {
     // 1. Immediately send the welcome frame.
     let welcome = serde_json::json!({
         "type": "welcome",
@@ -828,12 +1002,6 @@ async fn ws_client_loop(mut socket: WebSocket) {
     if socket.send(Message::Text(welcome.to_string().into())).await.is_err() {
         return;
     }
-
-    // 2. The per-server state (installed at spawn; tests install per test).
-    let state = match web_state_registry::current() {
-        Some(state) => state,
-        None => return,
-    };
 
     // 3. Subscribe to the shared galaxy event bus.
     let mut events = state.galaxy_events.subscribe();
@@ -867,7 +1035,7 @@ async fn ws_client_loop(mut socket: WebSocket) {
                                         (None, None) => {}
                                         (Some(old), None) => {
                                             if state.watch_dec(&old) {
-                                                state.next_watch_generation();
+                                                state.bump_watch_generation(&old);
                                             }
                                         }
                                         (old, Some(id)) => {
@@ -877,7 +1045,7 @@ async fn ws_client_loop(mut socket: WebSocket) {
                                                     continue;
                                                 }
                                                 if state.watch_dec(&old) {
-                                                    state.next_watch_generation();
+                                                    state.bump_watch_generation(&old);
                                                 }
                                             }
                                             if state.watch_inc(&id) {
@@ -904,7 +1072,13 @@ async fn ws_client_loop(mut socket: WebSocket) {
                 }
             }
             event = events.recv() => {
-                let Ok(event) = event else { break };
+                // Blocker #5 fix: a slow client that Lagged (skipped stale
+                // events) CONTINUES serving — the next live event resyncs it.
+                let event = match event {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 if let Some(json) = ui_event_json(&event) {
                     // Send failure = dead client: end THIS loop only.
                     if socket.send(Message::Text(json.into())).await.is_err() {
@@ -919,14 +1093,14 @@ async fn ws_client_loop(mut socket: WebSocket) {
     // when the refcount hits 0).
     if let Some(old) = watched {
         if state.watch_dec(&old) {
-            state.next_watch_generation();
+            state.bump_watch_generation(&old);
         }
     }
 }
 
 /// Spawn the shared 30 s periodic probe task for a newly watched system.
 fn spawn_watched_probe_task(state: Arc<WebState>, system_id: String) {
-    let generation = state.current_watch_generation();
+    let generation = state.watch_generation_of(&system_id);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(WATCHED_SYSTEM_PROBE_INTERVAL);
         ticker.tick().await; // prime (fires immediately)
@@ -934,7 +1108,7 @@ fn spawn_watched_probe_task(state: Arc<WebState>, system_id: String) {
             ticker.tick().await;
             // Stop when the generation moved on (a newer task owns the
             // watch) or the refcount hit 0 (last watcher left).
-            if state.current_watch_generation() != generation
+            if state.watch_generation_of(&system_id) != generation
                 || state.watch_count(&system_id) == 0
             {
                 break;
@@ -1002,27 +1176,6 @@ fn ui_event_json(event: &GalaxyUiEvent) -> Option<String> {
 // State registry (upgrade callbacks cannot capture extractors)
 // =============================================================================
 
-mod web_state_registry {
-    use super::WebState;
-    use std::sync::Arc;
-
-    static REGISTRY: std::sync::RwLock<Option<Arc<WebState>>> =
-        std::sync::RwLock::new(None);
-
-    /// Install the server state.  Called by `spawn_server` before serving.
-    /// WHY RwLock (not OnceLock): each bind replaces the previous state —
-    /// the daemon binds at most one server per process, and the tests bind
-    /// one per test with separate in-memory DBs.
-    pub fn install(state: Arc<WebState>) {
-        *REGISTRY.write().expect("registry write") = Some(state);
-    }
-
-    /// The installed state (None before `spawn_server` completes).
-    pub fn current() -> Option<Arc<WebState>> {
-        REGISTRY.read().expect("registry read").clone()
-    }
-}
-
 // =============================================================================
 // Spawn + handle
 // =============================================================================
@@ -1033,6 +1186,8 @@ pub struct WebHandle {
     pub local_addr: SocketAddr,
     probe_rx: mpsc::UnboundedReceiver<ClockProbeCmd>,
     shutdown: Option<oneshot::Sender<()>>,
+    /// The server's shared state (tests read watch counters through here).
+    state: Arc<WebState>,
 }
 
 impl WebHandle {
@@ -1040,6 +1195,11 @@ impl WebHandle {
     /// it and drains it in a `tokio::select!` arm).
     pub fn take_probe_rx(&mut self) -> mpsc::UnboundedReceiver<ClockProbeCmd> {
         std::mem::replace(&mut self.probe_rx, mpsc::unbounded_channel().1)
+    }
+
+    /// The server's shared state (watch counters + event bus; tests).
+    pub fn state(&self) -> Arc<WebState> {
+        Arc::clone(&self.state)
     }
 
     /// Signal the server task to stop (graceful drain is the caller's).
@@ -1064,7 +1224,6 @@ pub fn build_state(
             probe_tx,
             cors_origins,
             watched: std::sync::Mutex::new(HashMap::new()),
-            watch_generation: AtomicU64::new(0),
             probe_locks: std::sync::Mutex::new(HashMap::new()),
             probe_cache: std::sync::Mutex::new(HashMap::new()),
         }),
@@ -1083,8 +1242,7 @@ pub async fn spawn_server(
     galaxy_events: GalaxyEventBus,
 ) -> Result<WebHandle> {
     let (state, probe_rx) = build_state(db, galaxy_events, web.cors_origins.clone());
-    web_state_registry::install(Arc::clone(&state));
-    let router = build_router(state);
+    let router = build_router(Arc::clone(&state));
 
     let listener = tokio::net::TcpListener::bind(&web.listen_addr)
         .await
@@ -1104,6 +1262,7 @@ pub async fn spawn_server(
         local_addr,
         probe_rx,
         shutdown: Some(shutdown_tx),
+        state,
     })
 }
 
@@ -1114,6 +1273,9 @@ pub async fn spawn_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+
     use crate::daemon::config::WebConfig;
     use crate::daemon::galaxy::{self, GalaxyRequest};
     use crate::daemon::identity::NodeIdentity;
@@ -1303,7 +1465,7 @@ mod tests {
             // passed? spawn_server consumed the Arc — rebuild instead:
             // use the /api route with a fresh db is complex; simplest: the
             // same DB is inside the WebHandle — expose via test registry.
-            let state = web_state_registry::current().expect("installed");
+            let state = handle.state();
             seed_system(&state.db, &identity)
         };
         let _ = &mut handle;
@@ -1313,7 +1475,7 @@ mod tests {
         let (mut handle2, addr2) = spawn_test_server(vec![]).await;
         let identity2 = NodeIdentity::generate().expect("identity 2");
         let system_id2 = {
-            let state = web_state_registry::current().expect("installed (server 2)");
+            let state = handle2.state();
             seed_system(&state.db, &identity2)
         };
         drop(handle2.take_probe_rx());
@@ -1365,13 +1527,74 @@ mod tests {
         assert!(meta["server_unix_ms"].as_i64().unwrap() > 0);
         assert_eq!(meta["committed_system_count"].as_i64(), Some(1));
 
-        // ---- Galaxy + system detail: zero plumbing leakage (TC-016-034). ----
+        // ---- Galaxy schema (Blocker #1 fix): the wrapper object + object
+        // position/scores, asserted verbatim per Step 2 §5.2. ----
         let (_, _, body) = http_request(addr, "GET", "/api/v1/galaxy", &[]).await;
-        let galaxy_rows: serde_json::Value = serde_json::from_slice(&body).expect("galaxy json");
-        let rows = galaxy_rows.as_array().expect("array");
+        let galaxy: serde_json::Value = serde_json::from_slice(&body).expect("galaxy json");
+        assert!(
+            galaxy["server_unix_ms"].is_i64(),
+            "galaxy must carry server_unix_ms: {galaxy}"
+        );
+        let rows = galaxy["systems"].as_array().expect("systems array");
         assert_eq!(rows.len(), 1, "seeded system only");
+        let row = &rows[0];
+        for key in ["x", "y", "z", "arm_index", "radius"] {
+            assert!(
+                row["position"][key].is_number(),
+                "galaxy position must carry {key} (object form): {row}"
+            );
+        }
+        for key in ["habitability", "resources", "strategic", "overall", "label"] {
+            assert!(
+                row["scores"][key].is_number() || row["scores"][key].is_string(),
+                "galaxy scores must carry {key} (object form): {row}"
+            );
+        }
+        // ---- System detail: strict schema + zero plumbing leakage. ----
         let (_, _, body) = http_request(addr, "GET", &detail, &[]).await;
         let system: serde_json::Value = serde_json::from_slice(&body).expect("system json");
+        assert!(system["star"].is_object(), "detail nests star fields");
+        assert!(
+            system["genesis_lineage"].is_object(),
+            "detail carries genesis_lineage (Blocker #3): {system}"
+        );
+        assert!(
+            system["genesis_lineage"]["cert_strength"].is_string(),
+            "genesis_lineage carries cert_strength"
+        );
+        assert!(
+            system["genesis_lineage"]["provider_systems"].is_array(),
+            "genesis_lineage carries provider_systems"
+        );
+        // Sub-orbital bodies carry authoritative orbital params (Blocker #3).
+        for planet in system["planets"].as_array().expect("planets array") {
+            for sub in planet["sub_orbital_bodies"].as_array().unwrap_or(&Vec::new()) {
+                match sub["body_type"].as_str().unwrap_or_default() {
+                    "Moon" => {
+                        for key in ["a_m_rp", "e_m", "m0_rad", "omega_rad", "period_days"] {
+                            assert!(
+                                sub[key].is_number(),
+                                "Moon sub-bodies must carry {key}: {sub}"
+                            );
+                        }
+                    }
+                    "Ring segment" => {
+                        for key in [
+                            "r_inner_rp",
+                            "r_outer_rp",
+                            "tau",
+                            "inner_edge_period_days",
+                        ] {
+                            assert!(
+                                sub[key].is_number(),
+                                "RingSegment sub-bodies must carry {key}: {sub}"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Recursively scan for banned plumbing terms (TC-016-034 list).
         let mut banned_hits = Vec::new();
         scan_banned(&system, &mut banned_hits);
@@ -1379,10 +1602,8 @@ mod tests {
             banned_hits.is_empty(),
             "system detail must carry zero plumbing terms; hit: {banned_hits:?}"
         );
-        let (_, _, body) = http_request(addr, "GET", "/api/v1/galaxy", &[]).await;
-        let galaxy_rows: serde_json::Value = serde_json::from_slice(&body).expect("galaxy json");
         let mut banned_hits = Vec::new();
-        scan_banned(&galaxy_rows, &mut banned_hits);
+        scan_banned(&galaxy, &mut banned_hits);
         assert!(banned_hits.is_empty(), "galaxy rows must be plumbing-free");
         // System detail carries planets + m0/omega + liveness (TC-016-026 step 3).
         assert!(system["planets"].is_array());
@@ -1484,7 +1705,7 @@ mod tests {
         let (mut handle, addr) = spawn_test_server(vec![]).await;
         let identity = NodeIdentity::generate().expect("identity");
         let system_id = {
-            let state = web_state_registry::current().expect("installed");
+            let state = handle.state();
             seed_system(&state.db, &identity)
         };
         let _ = &mut handle;
@@ -1518,7 +1739,7 @@ mod tests {
         .expect("send watch");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         {
-            let state = web_state_registry::current().expect("installed");
+            let state = handle.state();
             assert_eq!(state.watch_count(&system_id), 1, "one watcher registered");
         }
         ws.send(WsMessage::Text(
@@ -1528,7 +1749,7 @@ mod tests {
         .expect("send release");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         {
-            let state = web_state_registry::current().expect("installed");
+            let state = handle.state();
             assert_eq!(state.watch_count(&system_id), 0, "watch released");
         }
 
@@ -1569,7 +1790,7 @@ mod tests {
         })
         .await;
         // Sibling still receives events (broadcast a galaxy event).
-        let state = web_state_registry::current().expect("installed");
+        let state = handle.state();
         let _ = state.galaxy_events.send(GalaxyUiEvent::SystemOnline {
             system_id: system_id.clone(),
         });
@@ -1714,5 +1935,46 @@ mod tests {
             after_system_id: None,
             limit: 12,
         };
+    }
+
+    // -------------------------------------------------------------------------
+    // Blocker #5 fix test: unsubscribing system_B NEVER kills system_A's
+    // watch generation (the old global counter did exactly that).
+    // -------------------------------------------------------------------------
+    #[test]
+    fn tc_16_028_fix_cross_system_watch_generation_isolation() {
+        let conn = crate::storage::init_db(":memory:").expect("v7 db");
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        let bus = galaxy::galaxy_event_bus();
+        let (state, _probe_rx) = build_state(db, bus, vec![]);
+
+        let system_a = "a".repeat(32);
+        let system_b = "b".repeat(32);
+
+        // Client 1 watches A; Client 2 watches B.
+        assert!(state.watch_inc(&system_a), "first watcher of A");
+        assert!(state.watch_inc(&system_b), "first watcher of B");
+        let gen_a = state.watch_generation_of(&system_a);
+
+        // Client 2 unsubscribes from B.
+        assert!(state.watch_dec(&system_b), "last watcher of B leaves");
+        // (the old code bumped a GLOBAL generation here, killing A's task)
+        assert!(
+            state.watch_generation_of(&system_a) == gen_a,
+            "unsubscribing B must NEVER change A's generation (Blocker #5)"
+        );
+        assert_eq!(state.watch_count(&system_a), 1, "A stays watched");
+        assert_eq!(state.watch_count(&system_b), 0, "B is unwatched");
+
+        // A re-watch of B gets a FRESH generation without touching A's.
+        assert!(state.watch_inc(&system_b));
+        assert!(
+            state.watch_generation_of(&system_b) > 0,
+            "B's new watch carries a fresh generation"
+        );
+        assert!(
+            state.watch_generation_of(&system_a) == gen_a,
+            "A's generation is still untouched"
+        );
     }
 }

@@ -2002,22 +2002,29 @@ mod tests {
             .expect("Case A: trusted bootstrap seed must be accepted");
         assert_eq!(verification.cert_strength, "galactic_seed");
 
-        // Case B — same valid preimage but an ordinary non-bootstrap remote
-        // host: REJECTED, zero rows.
+        // Case B — an ordinary NON-BOOTSTRAP remote peer self-minting a
+        // `galactic_seed` with its OWN keypair and a fully valid SHAKE256
+        // preimage (the real attack: `seed_pubkey = outsider_pk`,
+        // `genesis_pubkey = outsider_pk`, `host = outsider`, preimage
+        // recomputed under the outsider key).  With all earlier checks
+        // passing (host == genesis ✓, genome lengths ✓, preimage ✓),
+        // rejection MUST come from the `trusted_bootstrap_peer_ids` gate —
+        // anything else (e.g. a regressed bootstrap gate, mutation M4b)
+        // fails this assertion.
+        let outsider_genome =
+            entropy::compute_star_genome(&entropy_pool, &outsider_pk, &nonce);
         let case_b = seed_announcement(
             &outsider_sk, &outsider_pk, "galactic_seed",
-            &entropy_pool, &seed_pk, &nonce, &star_genome, 1_798_300_300,
+            &entropy_pool, &outsider_pk, &nonce, &outsider_genome, 1_798_300_300,
         );
         let err = verify_galaxy_announcement(&case_b, &trusted, &[])
             .expect_err("Case B: non-bootstrap remote must be rejected");
-        // WHY this needle: the outsider host signs an announcement whose
-        // genesis key belongs to the seed node, so the host-ownership gate
-        // (host == genesis or rotation-linked) fires before the bootstrap
-        // trust gate. Both gates reject Case B; either message proves it.
+        // WHY this needle: the outsider now owns every key in the
+        // announcement, so ONLY the bootstrap trust gate can reject it —
+        // the error MUST name the non-bootstrap rejection (M4b kill).
         assert!(
-            err.to_string().contains("neither the genesis_pubkey")
-                || err.to_string().contains("non-bootstrap"),
-            "Case B error should name a trust failure: {err}"
+            err.to_string().contains("non-bootstrap"),
+            "Case B error must name the non-bootstrap trust rejection: {err}"
         );
 
         // Case C — trusted peer, but entropy_pool < 32 bytes: REJECTED.
