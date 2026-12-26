@@ -615,19 +615,19 @@ require_tool python3
 [[ -x "${SBD}" ]] || fail "sbd binary not found or not executable at ${SBD}"
 [[ -x "${SB}" ]] || fail "sb binary not found or not executable at ${SB}"
 
-# Pick 3 free local ports for P2P (B, A) and HTTP web (A)
-read -r PORT_B PORT_A WEB_PORT_A < <(python3 - <<'PY'
+# Pick 2 free local ports: P2P (B) and HTTP web (A); A and C use listen_addrs = []
+read -r PORT_B WEB_PORT_A < <(python3 - <<'PY'
 import socket
 socks = []
 ports = []
-for _ in range(3):
+for _ in range(2):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
     ports.append(s.getsockname()[1])
     socks.append(s)
 for s in socks:
     s.close()
-print(ports[0], ports[1], ports[2])
+print(ports[0], ports[1])
 PY
 )
 
@@ -667,7 +667,7 @@ wait_for_socket() {
 
 mkdir -p "${WORK}/node-a" "${WORK}/node-b" "${WORK}/node-c"
 
-# Write Node B (mutual peer / relay hub)
+# Write Node B (mutual peer hub; relay_enabled = false so A and C cannot circuit-dial)
 cat > "${WORK}/node-b/config.toml" <<EOF
 [daemon]
 data_dir = "${WORK}/node-b"
@@ -685,7 +685,7 @@ listen_addrs = ["/ip4/127.0.0.1/tcp/${PORT_B}"]
 bootstrap_nodes = ["${DEAD_BOOTSTRAP}"]
 favored_peers = []
 kad_mode = "server"
-relay_enabled = true
+relay_enabled = false
 max_peers = 32
 EOF
 
@@ -698,7 +698,7 @@ STATUS_B="$(rpc_call "${WORK}/node-b/sbd.sock" "node.status" "{}")"
 PEER_B="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["result"]; assert d["version"]=="0.10.0" and d["protocol_version"]=="1.1.0", d; print(d["peer_id"])' "${STATUS_B}")"
 ADDR_B="/ip4/127.0.0.1/tcp/${PORT_B}/p2p/${PEER_B}"
 
-# Write Node A (viewer with --web enabled via CLI, launched from EMPTY_CWD)
+# Write Node A (double-NAT viewer: listen_addrs = [], --web enabled via CLI from EMPTY_CWD)
 cat > "${WORK}/node-a/config.toml" <<EOF
 [daemon]
 data_dir = "${WORK}/node-a"
@@ -712,7 +712,7 @@ node_type = "homestar"
 unix_socket = "${WORK}/node-a/sbd.sock"
 
 [network]
-listen_addrs = ["/ip4/127.0.0.1/tcp/${PORT_A}"]
+listen_addrs = []
 bootstrap_nodes = ["${ADDR_B}"]
 favored_peers = ["${ADDR_B}"]
 relay_enabled = false
@@ -939,8 +939,15 @@ done
 [[ -n "${GLOBAL_SYS_ID}" ]] || fail "Node A did not receive Vespera Staging over /starbitrage/galaxy"
 
 grep -q '"genesis_ceremony"' "${WS_LOG}" || fail "WS log did not capture genesis_ceremony event"
-SYS_JSON="$(curl -fsS "${BASE_URL}/api/v1/systems/${GLOBAL_SYS_ID}")"
-python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["star"] and len(d["planets"])>=1, "missing bodies"; raw=sys.argv[1].lower(); assert "12d3koow" not in raw and "peer_id" not in raw and "relay-only" not in raw, "P2P plumbing leaked"' "${SYS_JSON}"
+curl -fsS "${BASE_URL}/api/v1/systems/${GLOBAL_SYS_ID}" -o "${WORK}/sys.json"
+python3 - "${WORK}/sys.json" <<'PY'
+import json, sys
+raw = open(sys.argv[1], "r", encoding="utf-8").read()
+d = json.loads(raw)
+assert d["star"] and len(d["planets"]) >= 1, "missing bodies"
+low = raw.lower()
+assert "12d3koow" not in low and "peer_id" not in low and "relay-only" not in low, "P2P plumbing leaked"
+PY
 # Subscribe WS client to GLOBAL_SYS_ID via RFC-6455 masked watch_system frame
 printf '{"type":"watch_system","system_id":"%s"}\n' "${GLOBAL_SYS_ID}" >> "${WS_CMD}"
 pass "TC-V0100-E2E-03: Live genesis on C propagated via /starbitrage/galaxy + WS genesis_ceremony + full API reconstruction"
