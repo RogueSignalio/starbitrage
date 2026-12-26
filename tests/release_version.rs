@@ -222,12 +222,14 @@ fn tc_111_090_explicit_0_8_0_release_bump() {
     // Derivation (#120): 0.9.2 ships the clean-slate public cutover
     // (Galactic Center domain + public repo URL); every manifest and lock
     // self-entry must agree.
+    // RE-BASELINE (#16, SE Run #1692 Chunk 5): 0.9.2 -> 0.10.0 — the
+    // Star System Visualizer release (#16): manifest + lock agreement.
     let content = read_file("Cargo.toml");
     let manifest: toml::Value = content.parse().expect("Cargo.toml must be valid TOML");
     assert_eq!(
         manifest["package"]["version"].as_str(),
-        Some("0.9.2"),
-        "root Cargo.toml package.version must be 0.9.2"
+        Some("0.10.0"),
+        "root Cargo.toml package.version must be 0.10.0"
     );
     // Derivation (#112 A1): the root package is `starbitrage`.
     assert_eq!(
@@ -240,8 +242,8 @@ fn tc_111_090_explicit_0_8_0_release_bump() {
     let sb_manifest: toml::Value = sb.parse().expect("sb/Cargo.toml must be valid TOML");
     assert_eq!(
         sb_manifest["package"]["version"].as_str(),
-        Some("0.9.2"),
-        "sb/Cargo.toml package.version must be 0.9.2"
+        Some("0.10.0"),
+        "sb/Cargo.toml package.version must be 0.10.0"
     );
     assert_eq!(
         sb_manifest["package"]["name"].as_str(),
@@ -251,14 +253,14 @@ fn tc_111_090_explicit_0_8_0_release_bump() {
 
     let lock = read_file("Cargo.lock");
     // Derivation (#112 rename, #120 bump): lock self-entries follow the
-    // renamed packages at the 0.9.2 workspace version.
+    // renamed packages at the current workspace version (0.10.0, #16 Chunk 5).
     assert!(
-        lock.contains("name = \"starbitrage\"\nversion = \"0.9.2\""),
-        "Cargo.lock starbitrage self-entry must be 0.9.2"
+        lock.contains("name = \"starbitrage\"\nversion = \"0.10.0\""),
+        "Cargo.lock starbitrage self-entry must be 0.10.0"
     );
     assert!(
-        lock.contains("name = \"sb\"\nversion = \"0.9.2\""),
-        "Cargo.lock sb self-entry must be 0.9.2"
+        lock.contains("name = \"sb\"\nversion = \"0.10.0\""),
+        "Cargo.lock sb self-entry must be 0.10.0"
     );
 }
 
@@ -287,9 +289,10 @@ fn tc_111_091_all_binaries_report_0_8_0() {
             output.status.success(),
             "{name} --version failed: {stdout}"
         );
-        // Derivation (#120, re-baselined at v0.9.2): 0.9.2 is the release
-        // this run ships (TC-111-090 pins the manifest literal).
-        let expected = format!("{name} 0.9.2");
+        // Derivation (#120, re-baselined at v0.9.2; #16 Chunk 5:
+        // 0.10.0 is the release this run ships — TC-111-090 pins the
+        // manifest literal).
+        let expected = format!("{name} 0.10.0");
         assert!(
             stdout.contains(&expected),
             "{name} --version must report '{expected}', got: {stdout}"
@@ -437,10 +440,10 @@ fn tc_112_003_workspace_manifests_renamed() {
         "workspace.package.license-file must be 'LICENSE'"
     );
 
-    // Derivation (#112, re-baselined #120 at 0.9.2): package.name ==
-    // "starbitrage" and the workspace version is 0.9.2.
+    // Derivation (#112, re-baselined #120 at 0.9.2; #16 Chunk 5 at 0.10.0):
+    // package.name == "starbitrage" and the workspace version is 0.10.0.
     assert_eq!(root["package"]["name"].as_str(), Some("starbitrage"));
-    assert_eq!(root["package"]["version"].as_str(), Some("0.9.2"));
+    assert_eq!(root["package"]["version"].as_str(), Some("0.10.0"));
     // Derivation (A1): license-file is inherited from the workspace, and no
     // bare `license =` key may sit alongside it (TC-112-005 overlap).
     assert_eq!(root["package"]["license-file"].get("workspace"), Some(&toml::Value::Boolean(true)));
@@ -472,9 +475,9 @@ fn tc_112_003_workspace_manifests_renamed() {
     );
 
     // --- sb member manifest ---
-    // Derivation (#120): the sb member follows the workspace 0.9.2 bump.
+    // Derivation (#120, #16 Chunk 5): the sb member follows the 0.10.0 bump.
     assert_eq!(sb["package"]["name"].as_str(), Some("sb"));
-    assert_eq!(sb["package"]["version"].as_str(), Some("0.9.2"));
+    assert_eq!(sb["package"]["version"].as_str(), Some("0.10.0"));
     assert_eq!(sb["package"]["license-file"].get("workspace"), Some(&toml::Value::Boolean(true)));
     assert!(
         sb["package"].get("license").is_none(),
@@ -590,9 +593,9 @@ fn tc_112_006_cargo_lock_renamed_self_entries() {
     for pkg in packages {
         names.push(pkg.get("name").and_then(|n| n.as_str()).expect("package name"));
     }
-    // Derivation (#112 rename, #120 bump): starbitrage and sb are present
-    // at 0.9.2.
-    for (name, version) in [("starbitrage", "0.9.2"), ("sb", "0.9.2")] {
+    // Derivation (#112 rename, #120 bump; #16 Chunk 5): starbitrage and sb
+    // are present at 0.10.0.
+    for (name, version) in [("starbitrage", "0.10.0"), ("sb", "0.10.0")] {
         let entry = packages
             .iter()
             .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(name))
@@ -690,9 +693,9 @@ fn tc_112_008_binaries_report_renamed_version() {
             out.status.success(),
             "{name} --version failed: {stdout}"
         );
-        // Derivation (#112 TC-112-008, re-baselined #120 for 0.9.2):
-        // --version outputs match "sb 0.9.2" / "sbd 0.9.2" / "sbadmin 0.9.2".
-        let expected = format!("{name} 0.9.2");
+        // Derivation (#112 TC-112-008, re-baselined #120 for 0.9.2;
+        // #16 Chunk 5): --version outputs match "sb 0.10.0" etc.
+        let expected = format!("{name} 0.10.0");
         assert!(
             stdout.contains(&expected),
             "{name} --version must report '{expected}', got: {stdout}"
@@ -999,28 +1002,49 @@ fn tc_124_002_all_help_surfaces_no_dev_notes() {
 #[test]
 fn tc_120_033_changelog_single_epoch_0_9_2() {
     let changelog = read_file("CHANGELOG.md");
-    // Derivation (TC-120-033): the document opens with the title followed
-    // directly by the [0.9.2] epoch header (2026-12-23 ship date).
+    // RE-BASELINE (#16, SE Run #1692 Chunk 5): the changelog opens with the
+    // [0.10.0] header (2026-12-26 ship date) directly above the preserved
+    // [0.9.2] epoch header (2026-12-23) — a two-epoch public history.
     assert!(
-        changelog.starts_with("# CHANGELOG\n\n## [0.9.2] — 2026-12-23\n"),
-        "CHANGELOG.md must open with the [0.9.2] epoch header, got: {:?}",
+        changelog.starts_with("# CHANGELOG\n\n## [0.10.0] — 2026-12-26\n"),
+        "CHANGELOG.md must open with the [0.10.0] epoch header, got: {:?}",
         changelog.lines().take(3).collect::<Vec<_>>()
+    );
+    assert!(
+        changelog.contains("## [0.9.2] — 2026-12-23"),
+        "the [0.9.2] epoch header must be preserved directly below"
     );
     assert!(
         changelog.contains("Initial Public Release"),
         "the [0.9.2] epoch must be the Initial Public Release"
     );
-    // Derivation (TC-120-033): EXACTLY ONE release header in the whole
-    // document — zero historical pre-0.9.2 epochs survive the clean cut.
+    // RE-BASELINE (#16 Chunk 5): EXACTLY TWO release headers — [0.10.0]
+    // above [0.9.2], zero pre-0.9.2 history.
     let release_headers: Vec<&str> = changelog
         .lines()
         .filter(|l| l.starts_with("## ["))
         .collect();
     assert_eq!(
         release_headers,
-        vec!["## [0.9.2] — 2026-12-23"],
-        "CHANGELOG.md must carry exactly the [0.9.2] header: {release_headers:?}"
+        vec!["## [0.10.0] — 2026-12-26", "## [0.9.2] — 2026-12-23"],
+        "CHANGELOG.md must carry exactly the [0.10.0] + [0.9.2] headers: {release_headers:?}"
     );
+    // The [0.10.0] epoch documents the #16 visualizer surface.
+    let v0100 = changelog.split("## [0.9.2]").next().unwrap_or_default();
+    for needle in [
+        "Star System Visualizer",
+        "`[web]`",
+        "`--web`",
+        "`1.1.0`",
+        "`discovered_systems`",
+        "`v7`",
+        "issue #16",
+    ] {
+        assert!(
+            v0100.contains(needle),
+            "the [0.10.0] epoch must document {needle}"
+        );
+    }
     // Derivation (TC-120-033): the epoch documents the shipped surface.
     for needle in [
         "`sbd`",
@@ -1334,4 +1358,93 @@ fn tc_107_003_unreachable_code_allows_are_scoped() {
         1,
         "transport.rs must carry exactly 1 module-scoped allow"
     );
+}
+
+// =============================================================================
+// #16 (SE Run #1692 Chunk 5) — TC-016-035: v0.10.0 packaging, zero new
+// client deps in sb, zero git dependencies, and the Git-free release-tarball
+// install one-liner in the README.
+// =============================================================================
+
+/// TC-016-035 (AC9): packaging + docs gate.
+///
+/// * `cargo package -p starbitrage --list` includes DESIGN.md and the five
+///   `web/*` embedded assets (the visualizer serves from the packaged crate).
+/// * `sb/Cargo.toml` gains ZERO web deps (no axum / tokio-tungstenite — the
+///   CLI stays thin).
+/// * `Cargo.lock` carries zero `git+` sources.
+/// * `README.md` documents the Git-free release-tarball install command
+///   (hosts with Git < 2.42 cannot clone a `object-format=sha256` repo).
+#[test]
+fn tc_016_035_packaging_and_tarball_docs_gate() {
+    let root = workspace_dir();
+
+    // ---- 1. cargo package --list includes the visualizer surface ----
+    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args(["package", "-p", "starbitrage", "--list", "--allow-dirty"])
+        .current_dir(&root)
+        .output()
+        .expect("run cargo package --list");
+    assert!(
+        output.status.success(),
+        "cargo package -p starbitrage --list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing = String::from_utf8_lossy(&output.stdout);
+    for file in [
+        "DESIGN.md",
+        "web/index.html",
+        "web/styles.css",
+        "web/math.js",
+        "web/app.js",
+        "web/favicon.svg",
+    ] {
+        assert!(
+            listing.contains(file),
+            "packaged starbitrage crate must include {file}; got:\n{listing}"
+        );
+    }
+
+    // ---- 2. sb/Cargo.toml: zero web dependencies ----
+    let sb_toml = read_file("sb/Cargo.toml");
+    for banned in ["axum", "tokio-tungstenite", "tungstenite", "tower-http"] {
+        assert!(
+            !sb_toml.contains(banned),
+            "sb/Cargo.toml must not depend on {banned} (the CLI stays thin)"
+        );
+    }
+
+    // ---- 3. Cargo.lock: zero git dependencies ----
+    let lock = read_file("Cargo.lock");
+    assert!(
+        !lock.contains("git+"),
+        "Cargo.lock must carry zero git+ sources"
+    );
+
+    // ---- 4. README carries the Git-free tarball one-liner ----
+    let readme = read_file("README.md");
+    for needle in [
+        "curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz",
+        "cd starbitrage-0.10.0",
+        "./install.sh -y",
+        "object-format=sha256",
+    ] {
+        assert!(
+            readme.contains(needle),
+            "README.md must document the Git-free tarball install ({needle:?})"
+        );
+    }
+    // INSTALL.md mirrors the one-liner.
+    let install_md = read_file("INSTALL.md");
+    assert!(
+        install_md.contains("v0.10.0.tar.gz"),
+        "INSTALL.md must document the release tarball"
+    );
+    // README documents [web] / --web / --web-listen.
+    for needle in ["[web]", "--web", "--web-listen", "listen_addr", "cors_origins"] {
+        assert!(
+            readme.contains(needle),
+            "README.md must document the visualizer config ({needle:?})"
+        );
+    }
 }

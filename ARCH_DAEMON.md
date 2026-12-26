@@ -2,9 +2,9 @@
 
 *Internal architecture and design of the Starbitrage P2P daemon.*
 
-**Version:** 0.9.2 (Clean-Slate Public Cutover [Issues #120, #128] + Phase 4–5 + v0.9.1 Polish [Issues #108, #118, #122, #123, #124, #125, #126] + Issue #112 Starbitrage rebrand & unified 1.0.0 `/starbitrage/*` wire suite + Issue #119 data-dir PID default & S1A partial-section defaults + Issue #113 RFC 2544 `198.18.0.0/15` private filtering + Issue #116 multi-IP/DNS relay circuit matching + Issue #117 outbound direct reachability + Issues #111, #102, #110)
+**Version:** 0.10.0 (Star System Visualizer [Issue #16] + 0.9.2 Clean-Slate Public Cutover [Issues #120, #128] + Phase 4–5 + v0.9.1 Polish [Issues #108, #118, #122, #123, #124, #125, #126] + Issue #112 Starbitrage rebrand & unified 1.0.0 `/starbitrage/*` wire suite + Issue #119 data-dir PID default & S1A partial-section defaults + Issue #113 RFC 2544 `198.18.0.0/15` private filtering + Issue #116 multi-IP/DNS relay circuit matching + Issue #117 outbound direct reachability + Issues #111, #102, #110)
 **Status:** Implemented
-**Protocol:** `1.0.0` (unified wire suite over versionless `/starbitrage/*` streams — see §2.7 and §5.7; `UPGRADE_REQUIRED` rejection for pre-0.9.0 peers)
+**Protocol:** `1.1.0` (unified wire suite over versionless `/starbitrage/*` streams, minor-bumped at v0.10.0 with `/starbitrage/galaxy` + `/starbitrage/system` [issue #16]; `MIN_PROTOCOL_VERSION` stays `1.0.0` so v0.9.2 peers remain compatible — see §2.7 and §5.7; `UPGRADE_REQUIRED` rejection for pre-0.9.0 peers)
 
 ---
 
@@ -28,10 +28,10 @@ The network stack is built on `libp2p`:
 - **Security**: **Noise (XX handshake)** for end-to-end encryption.
 - **Multiplexing**: **Yamux** for efficient stream multiplexing over a single connection.
 - **Protocols** (`SbBehaviour`, wrapped in a private `#[allow(unreachable_code)] mod behaviour` and re-exported as `SbBehaviour` / `SbBehaviourEvent` for zero-warning compilation under `rustc >= 1.100`, issue #107):
-    - **Identify** (`/starbitrage/identify`): Announces the agent version (`starbitrage/0.9.2`, no bootstrap suffix) and listen addresses to peers. Configured with `.with_cache_size(0)` and `.with_push_listen_addr_updates(true)` (issue #111 / #100 root-cause fix) so `libp2p-identify`'s default 100-peer internal cache cannot feed unfiltered loopback or Docker bridge IPs directly into `Swarm::dial`.
+    - **Identify** (`/starbitrage/identify`): Announces the agent version (`starbitrage/0.10.0`, no bootstrap suffix) and listen addresses to peers. Configured with `.with_cache_size(0)` and `.with_push_listen_addr_updates(true)` (issue #111 / #100 root-cause fix) so `libp2p-identify`'s default 100-peer internal cache cannot feed unfiltered loopback or Docker bridge IPs directly into `Swarm::dial`.
     - **Kademlia (DHT)** (`/starbitrage/kad`): Manages peer discovery and routing. Custom versionless protocol identifier isolates the Starbitrage DHT from the public IPFS DHT. In-memory store. Mode is configured via `[network] kad_mode`: `"auto"` (default), `"server"`, or `"client"`. Under `KadMode::Auto`, `sbd` pins Kademlia to `kad::Mode::Client` at construction and promotes to `kad::Mode::Server` **only** when a non-relayed external address is confirmed (`maybe_promote_kad_server`) — `/p2p-circuit` external addresses and `RelayOnly` peers are strictly excluded from Kademlia routing tables and never trigger DHT server promotion (issue #111).
     - **DHT Refresh**: Periodic random-walk queries keep the routing table healthy. Configurable via `dht_refresh_interval_secs` (default: 300 s). Publicly reachable stable nodes such as Galactic Center typically set this to 60 s in their config.
-    - **Handshake** (`/starbitrage/handshake`, Unified Wire Protocol `1.0.0`): Version and reachability negotiation request/response. See §2.7.
+    - **Handshake** (`/starbitrage/handshake`, Unified Wire Protocol `1.1.0`, floor `1.0.0`): Version and reachability negotiation request/response. See §2.7.
     - **Reachability Notice** (`/starbitrage/reachability`, Issue #111): Post-handshake request/response delivering the listener's async dial-back verdict (`ReachabilityNotice` → `ReachabilityAck`, 10 s timeout). See §2.7 and §6.1.
     - **Announce** (`/starbitrage/announce`, Phase 3 / Issue #80 / Issue #111): Post-handshake signed peer presence gossip, paced with ≥ 45 ms per-target spacing and per-recipient address scoping. See §2.8.
     - **Entropy** (`/starbitrage/genesis/entropy`, Phase 4 / Issue #111): Commit-reveal-verify star-system genesis entropy exchange, supporting on-demand `/p2p-circuit` dials to `RelayOnly` providers, ≥ 45 ms per-target pacing, `RATE_LIMITED` nack retry, bidirectional active-ceremony circuit pinning, and 1-attempt stale-circuit re-dial.
@@ -189,8 +189,8 @@ The migration report (list of inserted key paths) is logged at `INFO` level.
   "result": {
     "peer_id": "12D3KooW...",
     "peer_count": 3,
-    "version": "0.9.2",
-    "protocol_version": "1.0.0",
+    "version": "0.10.0",
+    "protocol_version": "1.1.0",
     "nat_status": "Private",             // "unknown" | "Public(<addr>)" | "Private"
     "reachability": "outbound-only",     // "unknown" | "direct" | "hole-punched" | "outbound-only"
     "relay_reservations": 1,             // live ReservationManager active count
@@ -237,11 +237,11 @@ The migration report (list of inserted key paths) is logged at `INFO` level.
 }
 ```
 
-**`sb node status`** — CLI command (Issues #47, #111, #102, #112). Calls `node.status` and renders all `0.9.2` fields (with safe default fallbacks if fields are omitted):
+**`sb node status`** — CLI command (Issues #47, #111, #102, #112). Calls `node.status` and renders all versioned fields (with safe default fallbacks if fields are omitted):
 ```
 Peer ID:            12D3KooW...
-Version:            0.9.2
-Protocol:           1.0.0
+Version:            0.10.0
+Protocol:           1.1.0
 Reachability:       outbound-only
 NAT Status:         Private
 Relay Reservations: 1/3
@@ -332,8 +332,8 @@ identify::Event::Received
   ├── stage scope-filtered listen addrs in PreHandshakePeers (up to 16 addrs)
   └── (dialer) remove from pending_identify → send HandshakeRequest (1.0.0 payload)
 HandshakeRequest received (listener)
-  ├── check handshake_compatible("1.0.0", "1.0.0", request.protocol_version, request.min_compatible)
-  │     └── if incompatible: send Reject(UPGRADE_REQUIRED, "1.0.0"), defer disconnect until ResponseSent
+  ├── check handshake_compatible(PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, request.protocol_version, request.min_compatible)
+  │     └── if incompatible: send Reject(UPGRADE_REQUIRED, MIN_PROTOCOL_VERSION), defer disconnect until ResponseSent
   ├── promote_handshaked_peer() (enforces max_peers / favorite_capacity admission gate)
   ├── settle reachability_verdict inline (OutboundOnly → UnreachablePromptRelay) or Ack(ProbePending) + async dial-back
   └── broadcast_announcement() + seed_known_peers_to_new_peer() (paced ≥ 45 ms)
@@ -345,7 +345,7 @@ HandshakeResponse::Ack received (dialer)
 ```
 The listener side waits for the dialer's request; it does not initiate.
 
-**Version Compatibility Window (Unified Wire Protocol `1.0.0` Hard Cutover, #112 A4):**
+**Version Compatibility Window (Unified Wire Protocol, `1.0.0` hard cutover at #112 A4; minor bump to `1.1.0` at v0.10.0 [issue #16] adds `/starbitrage/galaxy` + `/starbitrage/system`, capability-gated via `supports_galaxy_v1_1`):**
 > **Updated by issue #112 (v0.9.0) — unified `1.0.0` versionless `/starbitrage/*` wire suite.**
 > All eight libp2p stream protocol IDs carry no per-protocol version suffix; compatibility
 > is negotiated once on `HandshakePayload.protocol_version` (`PROTOCOL_VERSION = "1.0.0"`,
@@ -582,6 +582,9 @@ Issue #81 adds a **Star System key** between the Node key and the Species key (f
 - **Before every migration step**, an online backup is taken via rusqlite's `backup::Backup` API, written to `{db_path}.pre-v{from_version}` (e.g. `starbitrage.db.pre-v0`) — the same `.pre-<version>` naming convention as the config migration backups. Prior backups are **never deleted**.
 - A fresh (empty) database is created directly at the current schema version, without replaying historical migrations.
 - **v5 → v6 (Issue #92)**: adds the `sighting_ledger` table (and its `system_id`/`peer_id` indexes). `create_sighting_ledger_schema()` uses `CREATE TABLE/INDEX IF NOT EXISTS` and is called from both the fresh-database path and `migrate_v5_to_v6()`, so it is idempotent. Before this fix the table was only ever created by the forward-migration path — a node whose DB was already at the latest `user_version` (e.g. a freshly-migrated or fresh-installed 0.6.x node) never got the table, and every signed Announce was then misreported as an `UnattestedKeyChange` suspicion signal because the sighting-ledger lookup failed as a missing-table error rather than a genuine key-change. The fix also ensures local storage errors during Announce verification are reported as storage errors rather than being folded into the attestation-failure path, so a transient local I/O problem no longer penalizes the sending peer's reputation (commits for #92, plus a related #93 fix below).
+
+- **v6 → v7 (Issue #16)**: adds the `discovered_systems` galaxy-map catalog (with `idx_discovered_systems_{host_peer,pubkey,name}` indexes and `CHECK (status IN ('homestar','fallow','galactic_seed'))`) plus the `announce_timestamp` monotonic replay guard. Additive-only — `create_discovered_systems_schema()` uses `CREATE TABLE/INDEX IF NOT EXISTS` from both the fresh-database path and `migrate_v6_to_v7()`. `CURRENT_SCHEMA_VERSION` is **7**.
+
 
 ### 5.7 Unified Wire Protocol 1.0.0 Hard Cutover (Issues #79, #80, #111, #112)
 

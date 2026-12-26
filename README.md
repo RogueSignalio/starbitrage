@@ -92,6 +92,17 @@ config, keyfile, peers, database — is preserved):
 ./install.sh -y --uninstall
 ```
 
+### Option C — Git-Free Release Tarball (hosts with Git < 2.42)
+
+The repository uses Git `object-format=sha256`, which Git < 2.42 cannot
+clone.  For those hosts, install straight from the signed release tarball:
+
+```bash
+curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz | tar -xz
+cd starbitrage-0.10.0
+./install.sh -y
+```
+
 <!-- install-end -->
 
 ---
@@ -336,6 +347,33 @@ An empty env var or file is treated as unset, and `sbd` fails closed (refuses
 to start) if no passphrase can be obtained and stdin is not a TTY.
 
 ---
+
+### Star System Visualizer (`[web]`, `sbd --web`, `--web-listen`)
+
+The daemon ships a built-in, strictly read-only HTTP + WebSocket visualizer
+(Deep-Space Observatory design system — see `DESIGN.md`):
+
+```toml
+[web]
+enabled = false                  # opt-in: zero HTTP sockets unless enabled
+listen_addr = "127.0.0.1:8080"  # bind address (port 0 = OS-assigned)
+cors_origins = []                # [] = same-origin; ["*"]; or explicit origins
+```
+
+```bash
+sbd --web                        # enable with the configured address
+sbd --web-listen 127.0.0.1:8080  # override the bind address (implies --web)
+```
+
+Endpoints: `GET /` (embedded UI), `/api/v1/meta`, `/api/v1/galaxy`,
+`/api/v1/systems/{system_id}`, `/api/v1/systems/{system_id}/clock`, and
+`/ws/v1/events`.  Only `GET` exists (mutations answer `405`); no admin
+RPCs, key material, or network plumbing are ever exposed through it.
+
+For a standalone `web/` deployment (UI served from a different origin),
+set `cors_origins` to the viewer origin and point the UI at the daemon with
+`?backend=https://<daemon-host>` — only `http`/`https` backend schemes are
+accepted (anything else falls back to same-origin).
 
 ## CLI Quick Reference
 

@@ -1308,6 +1308,17 @@ mod tests {
         };
         let _ = &mut handle;
 
+        // Second server whose probe channel is DROPPED (daemon closed):
+        // its /clock must answer 503 SERVICE_UNAVAILABLE (#16 Chunk 5).
+        let (mut handle2, addr2) = spawn_test_server(vec![]).await;
+        let identity2 = NodeIdentity::generate().expect("identity 2");
+        let system_id2 = {
+            let state = web_state_registry::current().expect("installed (server 2)");
+            seed_system(&state.db, &identity2)
+        };
+        drop(handle2.take_probe_rx());
+        let _ = &mut handle2;
+
         // ---- 405 Method Not Allowed on every defined path (TC-016-027). ----
         for path in ["/", "/api/v1/galaxy", "/api/v1/meta"] {
             for method in ["POST", "PUT", "DELETE", "PATCH"] {
@@ -1392,19 +1403,31 @@ mod tests {
         // is what matters here). ----
         let clock = format!("{detail}/clock");
         let (status, _, body) = http_request(addr, "GET", &clock, &[]).await;
-        // With no daemon event loop draining the probe channel in this
-        // fixture, the 5 s server-side timeout answers 504 GatewayTimeout
-        // (Step 2 §5.2); with an executor it answers 200 with the shape
-        // below.  Either is a correct, non-hanging contract.
+        // TIGHTENED (#16 Chunk 5): the exact contract — an open-but-
+        // unanswered probe channel (daemon alive, remote dead/stalled)
+        // yields 200 OK with online == false via the 5 s offline-synthesis
+        // backstop; only a CLOSED daemon channel yields 503. A 504 here
+        // would be a defect (curl -fsS requires 200, TC-V0100-E2E-05).
         assert!(
-            status == 200 || status == 503 || status == 504,
-            "clock answers (no probe executor in this fixture: {status})"
+            status == 200,
+            "an open unanswered probe channel must answer 200 OK with online=false (got {status})"
         );
-        if status == 200 {
-            let clock_json: serde_json::Value = serde_json::from_slice(&body).expect("clock");
-            assert!(clock_json["online"].is_boolean());
-            assert!(clock_json["clock_offset_ms"].is_i64());
-        }
+        let clock_json: serde_json::Value = serde_json::from_slice(&body).expect("clock json");
+        assert!(
+            clock_json["online"].as_bool() == Some(false),
+            "the synthesized offline answer must carry online == false: {clock_json}"
+        );
+        assert!(
+            clock_json["clock_offset_ms"].is_i64() && clock_json["rtt_ms"].is_null(),
+            "the synthesized offline answer carries rtt_ms == null and a 0 offset"
+        );
+        // Closed-daemon leg: server 2's probe channel is dropped -> 503.
+        let clock2 = format!("/api/v1/systems/{system_id2}/clock");
+        let (status2, _, _) = http_request(addr2, "GET", &clock2, &[]).await;
+        assert_eq!(
+            status2, 503,
+            "a closed daemon probe channel must answer 503 SERVICE_UNAVAILABLE"
+        );
         handle.shutdown();
     }
 

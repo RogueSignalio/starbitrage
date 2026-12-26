@@ -69,6 +69,40 @@ migrations are performed).
 
 For manual or packager workflows, see the sections below.
 
+### Git-Free Release Tarball (hosts with Git < 2.42)
+
+The repository uses Git `object-format=sha256`, which Git < 2.42 cannot
+clone.  Install from the release tarball instead — no Git required:
+
+```bash
+curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz | tar -xz
+cd starbitrage-0.10.0
+./install.sh -y
+```
+
+### Star System Visualizer
+
+The daemon ships a built-in, strictly read-only HTTP + WebSocket star system
+visualizer (see `DESIGN.md` for the design system).  It is disabled by
+default:
+
+```toml
+[web]
+enabled = false                  # zero HTTP sockets unless enabled
+listen_addr = "127.0.0.1:8080"  # bind address (port 0 = OS-assigned)
+cors_origins = []                # [] = same-origin; ["*"]; or explicit origins
+```
+
+```bash
+sbd --web                        # enable with the configured address
+sbd --web-listen 127.0.0.1:8080  # override the bind address (implies --web)
+```
+
+Open `http://127.0.0.1:8080/` in a browser.  For standalone `web/`
+deployments served from another origin, set `cors_origins` to the viewer
+origin and load the UI with `?backend=https://<daemon-host>` (only
+`http`/`https` schemes are accepted).
+
 ---
 
 ## Quick Start: Build and Run
