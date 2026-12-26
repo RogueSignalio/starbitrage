@@ -18,7 +18,9 @@ use tracing::{error, info};
 
 /// Current schema version.  Bump this whenever a new migration is appended to
 /// `MIGRATIONS`.
-pub const CURRENT_SCHEMA_VERSION: i32 = 6;
+///
+/// v7 (issue #16): additive `discovered_systems` galaxy-map catalog.
+pub const CURRENT_SCHEMA_VERSION: i32 = 7;
 
 /// Description of one schema migration step.
 #[derive(Debug, Clone)]
@@ -71,6 +73,12 @@ pub const MIGRATIONS: &[Migration] = &[
         to_version: 6,
         name: "add sighting ledger",
         apply: migrate_v5_to_v6,
+    },
+    Migration {
+        from_version: 6,
+        to_version: 7,
+        name: "add discovered systems catalog",
+        apply: migrate_v6_to_v7,
     },
 ];
 
@@ -244,6 +252,7 @@ pub fn create_fresh_schema(conn: &mut Connection) -> Result<()> {
     create_baseline_schema(&tx).context("failed to create baseline schema")?;
     create_migration_schema_v3(&tx).context("failed to create migration audit schema")?;
     create_sighting_ledger_schema(&tx).context("failed to create sighting-ledger schema")?;
+    create_discovered_systems_schema(&tx).context("failed to create discovered-systems schema")?;
 
     // Bring the genesis_certificates table to its current shape (status column
     // + CHECK constraint) using the same upgrade steps as the migration path.
@@ -526,6 +535,42 @@ fn migrate_v5_to_v6(tx: &Transaction) -> SqlResult<()> {
     Ok(())
 }
 
+/// v6 -> v7 (issue #16 / AC3): add the `discovered_systems` galaxy-map
+/// catalog — the local cache of cryptographically verified committed star
+/// systems learned over `/starbitrage/galaxy`.
+///
+/// The table is purely additive: no existing v6 table or column changes.
+/// `system_id` is the deterministic global identifier
+/// `hex(SHA-256(star_genome || genesis_pubkey))[0..32]` (16 bytes → 32
+/// lowercase hex chars), immune to local SQLite AUTOINCREMENT collisions
+/// across nodes.  The CHECK constraint admits only committed statuses —
+/// `candidate` and `discarded` systems are never gossiped (Ruling 4A) and
+/// are rejected at the storage layer as defense in depth.
+fn migrate_v6_to_v7(tx: &Transaction) -> SqlResult<()> {
+    create_discovered_systems_schema(tx)?;
+
+    let now = now_secs();
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at, details) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            7i32,
+            "add discovered systems catalog",
+            now,
+            "verified galaxy-map systems per issue #16 / AC3 (Ruling 4A)",
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// `discovered_systems` schema (v7, issue #16).  Kept idempotent
+/// (`CREATE TABLE IF NOT EXISTS`) so it can run on fresh databases and in
+/// the v6 -> v7 migration alike.
+fn create_discovered_systems_schema(tx: &Transaction) -> SqlResult<()> {
+    tx.execute_batch(DISCOVERED_SYSTEMS_DDL)?;
+    Ok(())
+}
+
 /// Return `true` if the database has no tables yet.
 fn is_fresh_db(conn: &Connection) -> SqlResult<bool> {
     let count: i32 = conn.query_row(
@@ -652,6 +697,56 @@ const BASELINE_SCHEMA_DDL: &str = r#"
     CREATE INDEX IF NOT EXISTS idx_moons_planet ON moons(planet_id);
 "#;
 
+/// `discovered_systems` DDL (schema v7, issue #16 / AC3).
+///
+/// Column semantics per SE Run #1692 Step 2 §2.3:
+/// * `system_id` — 32-char lowercase hex: `SHA-256(star_genome ||
+///   genesis_pubkey)` truncated to 16 bytes (§2.2 canonical global id).
+/// * `certificate_json` — canonical JSON of the verified
+///   `GenesisCertificate` or `SeedPreimageProof` carried by the announcement.
+/// * `provider_pubkeys_json` — JSON array of hex 32-byte provider pubkeys
+///   (resolved against `host_node_pubkey` for the genesis ceremony beams).
+/// * `announce_timestamp` — signed Unix seconds; the monotonic replay guard
+///   for per-system_id upserts (TC-016-015).
+/// * `announce_signature` — 64-byte Ed25519 signature under the
+///   `"starbitrage/galaxy_announce"` domain (see `daemon::galaxy`).
+const DISCOVERED_SYSTEMS_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS discovered_systems (
+        system_id               TEXT PRIMARY KEY,          -- 32-char lowercase hex: SHA-256(star_genome || genesis_pubkey)[0..16]
+        name                    TEXT NOT NULL,
+        status                  TEXT NOT NULL CHECK (status IN ('homestar', 'fallow', 'galactic_seed')),
+        host_peer_id            TEXT NOT NULL,             -- libp2p PeerId hosting the system
+        host_node_pubkey        BLOB NOT NULL,             -- 32-byte Ed25519 identity pubkey of hosting node
+        genesis_pubkey          BLOB NOT NULL,             -- 32-byte Ed25519 pubkey used in star_genome / coordinates
+        star_genome             BLOB NOT NULL,             -- 128-byte raw star genome
+        spectral_class          TEXT NOT NULL,
+        orbital_slots           INTEGER NOT NULL,
+        metallicity             REAL NOT NULL,
+        x                       REAL NOT NULL,
+        y                       REAL NOT NULL,
+        z                       REAL NOT NULL,
+        arm_index               INTEGER NOT NULL,
+        galactic_radius         REAL NOT NULL,
+        homeworld_name          TEXT,
+        homeworld_orbital_index INTEGER,
+        species_name            TEXT,
+        cert_strength           TEXT NOT NULL,             -- 'weak' | 'provisional' | 'verified' | 'fully_verified' | 'galactic_seed'
+        certificate_json        TEXT NOT NULL,             -- Canonical JSON of verified GenesisCertificate / SeedPreimageProof
+        provider_pubkeys_json   TEXT NOT NULL,             -- JSON array of hex-encoded 32-byte provider pubkeys (for genesis beams)
+        announce_timestamp      INTEGER NOT NULL,          -- Signed Unix seconds (monotonic replay guard per system_id)
+        announce_signature      BLOB NOT NULL,             -- 64-byte Ed25519 signature under "starbitrage/galaxy_announce"
+        first_discovered_at     INTEGER NOT NULL,
+        last_seen_online_at     INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_discovered_systems_host_peer
+        ON discovered_systems(host_peer_id);
+    CREATE INDEX IF NOT EXISTS idx_discovered_systems_pubkey
+        ON discovered_systems(host_node_pubkey);
+    CREATE INDEX IF NOT EXISTS idx_discovered_systems_name
+        ON discovered_systems(LOWER(name));
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,6 +791,8 @@ mod tests {
         migrate_db(&mut conn, path.to_str().unwrap()).unwrap();
 
         // Each migration inserted exactly one audit row.
+        // RE-BASELINED (SE Run #1692 Chunk 1, issue #16): 6 -> 7 — the
+        // additive v6 -> v7 `discovered_systems` migration adds a 7th row.
         let count: i32 = conn
             .query_row(
                 "SELECT COUNT(*) FROM schema_migrations",
@@ -703,7 +800,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
 
         // Side effects from each step are present.
         let has_details: bool = conn
@@ -735,7 +832,8 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count_after, 6, "re-running migration duplicated audit rows");
+        // RE-BASELINED (SE Run #1692 Chunk 1): 6 -> 7 (see the count above).
+        assert_eq!(count_after, 7, "re-running migration duplicated audit rows");
     }
 
     // TC-83-004: A failed migration rolls back cleanly.
@@ -1385,6 +1483,263 @@ mod tests {
             msg.contains("CHECK constraint failed"),
             "expected CHECK constraint failure on UPDATE; got: {}",
             msg
+        );
+    }
+
+    // =========================================================================
+    // TC-016-009 (SE Run #1692 Chunk 1, issue #16 / AC3): additive v6 -> v7
+    // migration creating `discovered_systems`.
+    // =========================================================================
+    #[test]
+    fn tc_16_009_additive_v6_to_v7_discovered_systems_schema() {
+        let tmp = TempDir::new().unwrap();
+        let path = temp_db_path(&tmp, "tc_16_009.db");
+        let mut conn = open_at_version_0(&path);
+
+        // 1. Build a REAL v6 database (all migrations up to and including v5
+        //    -> v6), carrying pre-existing systems / planets / moons /
+        //    genesis certificate / provider rows that v7 must not disturb.
+        migrate_with_migrations(&mut conn, path.to_str().unwrap(), &MIGRATIONS[..6]).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0)).unwrap(),
+            6,
+            "precondition: database must be at v6 before the v7 migration"
+        );
+
+        let seed_rows: [(&str, [u8; 128]); 2] = [
+            ("tc16-009-sys-a", [0x11u8; 128]),
+            ("tc16-009-sys-b", [0x22u8; 128]),
+        ];
+        let mut preexisting_system_ids: Vec<i64> = Vec::new();
+        for (sys_name, genome) in &seed_rows {
+            conn.execute(
+                "INSERT INTO systems (name, star_genome, entropy_pool, node_pubkey, nonce, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'fallow')",
+                rusqlite::params![sys_name, genome.to_vec(), vec![0u8; 64], vec![0u8; 32], vec![0u8; 16]],
+            )
+            .unwrap();
+            let system_id = conn.last_insert_rowid();
+            preexisting_system_ids.push(system_id);
+            conn.execute(
+                "INSERT INTO planets (system_id, orbital_index, raw_genome, body_type, orbital_radius_au, surface_temp_avg, habitability_score)
+                 VALUES (?1, 0, ?2, 0, 1.0, 280.0, 128)",
+                rusqlite::params![system_id, vec![0x33u8; 512]],
+            )
+            .unwrap();
+            let planet_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO moons (planet_id, orbital_index, raw_genome, mass_earth, surface_temp_avg)
+                 VALUES (?1, 0, ?2, 0.01, 200.0)",
+                rusqlite::params![planet_id, vec![0x44u8; 256]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO genesis_certificates
+                 (system_id, genome, nonce, node_pubkey, node_signature, cert_strength, created_at, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'weak', 1700000000, 'verified')",
+                rusqlite::params![system_id, genome.to_vec(), vec![1u8; 16], vec![1u8; 32], vec![2u8; 64]],
+            )
+            .unwrap();
+            let cert_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO genesis_providers
+                 (certificate_id, provider_pubkey, provider_index, genome_hash, verification_signature, verified_at)
+                 VALUES (?1, ?2, 0, ?3, ?4, 1700000000)",
+                rusqlite::params![cert_id, vec![0xABu8; 32], vec![0x55u8; 32], vec![3u8; 64]],
+            )
+            .unwrap();
+        }
+        let pre_systems: i32 = conn
+            .query_row("SELECT COUNT(*) FROM systems", [], |row| row.get(0))
+            .unwrap();
+        let pre_planets: i32 = conn
+            .query_row("SELECT COUNT(*) FROM planets", [], |row| row.get(0))
+            .unwrap();
+        let pre_moons: i32 = conn
+            .query_row("SELECT COUNT(*) FROM moons", [], |row| row.get(0))
+            .unwrap();
+        let pre_certs: i32 = conn
+            .query_row("SELECT COUNT(*) FROM genesis_certificates", [], |row| row.get(0))
+            .unwrap();
+        let pre_providers: i32 = conn
+            .query_row("SELECT COUNT(*) FROM genesis_providers", [], |row| row.get(0))
+            .unwrap();
+        // Derivation: 2 seeded systems x (1 planet + 1 moon + 1 certificate +
+        // 1 provider) each → 2 / 2 / 2 / 2 / 2.
+        assert_eq!((pre_systems, pre_planets, pre_moons, pre_certs, pre_providers), (2, 2, 2, 2, 2));
+
+        // Precondition: no `discovered_systems` table exists at v6.
+        let has_table: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'discovered_systems'",
+                [],
+                |row| row.get::<_, i32>(0),
+            )
+            .unwrap()
+            > 0;
+        assert!(!has_table, "precondition: discovered_systems must not exist at v6");
+
+        // 2. Migrate to latest (v7), then run migrate_db a SECOND time —
+        //    the second run must be a zero-write no-op (idempotency).
+        migrate_db(&mut conn, path.to_str().unwrap()).unwrap();
+        migrate_db(&mut conn, path.to_str().unwrap()).unwrap();
+
+        // 3. Version + audit assertions.
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(version, 7);
+        // 6 prior audit rows + exactly one new v7 row = 7 (derivation:
+        // migrations v1..v6 each insert one row; v6 -> v7 inserts row 7).
+        let audit_count: i32 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(audit_count, 7, "second run must not add audit rows");
+        let v7_row: (i32, String) = conn
+            .query_row(
+                "SELECT version, name FROM schema_migrations WHERE version = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(v7_row, (7, "add discovered systems catalog".to_string()));
+
+        // Pre-migration backup exists (online backup taken before the v6 ->
+        // v7 transaction opened; from_version = 6 → `*.pre-v6`).
+        let backup_path = path.with_extension("db.pre-v6");
+        assert!(backup_path.exists(), "pre-v6 backup should exist at {}", backup_path.display());
+        // The backup must still be at v6 (taken BEFORE the migration).
+        {
+            let backup_conn = Connection::open(&backup_path).unwrap();
+            let backup_version: i32 = backup_conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(backup_version, 6, "backup is a pre-migration v6 snapshot");
+            let backup_has_table: bool = backup_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'discovered_systems'",
+                    [],
+                    |row| row.get::<_, i32>(0),
+                )
+                .unwrap()
+                > 0;
+            assert!(!backup_has_table, "backup must not contain discovered_systems");
+        }
+
+        // All pre-existing v6 rows are intact — v7 is purely additive.
+        let post_systems: i32 = conn
+            .query_row("SELECT COUNT(*) FROM systems", [], |row| row.get(0))
+            .unwrap();
+        let post_planets: i32 = conn
+            .query_row("SELECT COUNT(*) FROM planets", [], |row| row.get(0))
+            .unwrap();
+        let post_moons: i32 = conn
+            .query_row("SELECT COUNT(*) FROM moons", [], |row| row.get(0))
+            .unwrap();
+        let post_certs: i32 = conn
+            .query_row("SELECT COUNT(*) FROM genesis_certificates", [], |row| row.get(0))
+            .unwrap();
+        let post_providers: i32 = conn
+            .query_row("SELECT COUNT(*) FROM genesis_providers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((post_systems, post_planets, post_moons, post_certs, post_providers), (2, 2, 2, 2, 2));
+        for (i, &system_id) in preexisting_system_ids.iter().enumerate() {
+            let name: String = conn
+                .query_row("SELECT name FROM systems WHERE id = ?1", [system_id], |row| row.get(0))
+                .unwrap();
+            assert_eq!(name, seed_rows[i].0, "seeded row {i} must be untouched");
+        }
+
+        // 4. CHECK constraint: direct SQL INSERTs with uncommitted statuses
+        //    ('candidate', 'discarded') are rejected by the storage layer.
+        for bad_status in ["candidate", "discarded"] {
+            let result = conn.execute(
+                "INSERT INTO discovered_systems
+                 (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome,
+                  spectral_class, orbital_slots, metallicity, x, y, z, arm_index, galactic_radius,
+                  cert_strength, certificate_json, provider_pubkeys_json,
+                  announce_timestamp, announce_signature, first_discovered_at)
+                 VALUES ('deadbeefdeadbeefdeadbeefdeadbeef', 'bad', ?1, 'peer', x'00', x'00', x'00',
+                         'G', 5, 0.0, 0.0, 0.0, 0.0, 0, 0.0,
+                         'weak', '{}', '[]', 0, x'00', 0)",
+                [bad_status],
+            );
+            assert!(result.is_err(), "status {bad_status:?} must be rejected");
+            let msg = result.unwrap_err().to_string();
+            assert!(
+                msg.contains("CHECK constraint failed"),
+                "expected CHECK constraint failure for {bad_status:?}; got: {msg}"
+            );
+        }
+        // Zero rows leaked in by the rejected INSERTs.
+        let ds_count: i32 = conn
+            .query_row("SELECT COUNT(*) FROM discovered_systems", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ds_count, 0);
+
+        // 5. Indexes and columns exist exactly as specified (§2.3).
+        for idx in [
+            "idx_discovered_systems_host_peer",
+            "idx_discovered_systems_pubkey",
+            "idx_discovered_systems_name",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx],
+                    |row| row.get::<_, i32>(0),
+                )
+                .unwrap()
+                > 0;
+            assert!(exists, "index {idx} must exist after v7 migration");
+        }
+        let expected_columns = [
+            "system_id", "name", "status", "host_peer_id", "host_node_pubkey", "genesis_pubkey",
+            "star_genome", "spectral_class", "orbital_slots", "metallicity", "x", "y", "z",
+            "arm_index", "galactic_radius", "homeworld_name", "homeworld_orbital_index",
+            "species_name", "cert_strength", "certificate_json", "provider_pubkeys_json",
+            "announce_timestamp", "announce_signature", "first_discovered_at", "last_seen_online_at",
+        ];
+        let actual_columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('discovered_systems') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(actual_columns, expected_columns.to_vec(), "column set/order must match §2.3 DDL");
+
+        // 6. Fresh `create_fresh_schema` database yields the IDENTICAL v7
+        //    schema (same table + index DDL text) as the migrated database.
+        let fresh_tmp = TempDir::new().unwrap();
+        let fresh_path = temp_db_path(&fresh_tmp, "tc_16_009_fresh.db");
+        let mut fresh_conn = Connection::open(&fresh_path).unwrap();
+        create_fresh_schema(&mut fresh_conn).unwrap();
+        let fresh_version: i32 = fresh_conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(fresh_version, 7, "fresh DB must initialize directly at v7");
+
+        let schema_objects = |c: &Connection| -> Vec<(String, String)> {
+            let mut stmt = c
+                .prepare(
+                    "SELECT name, sql FROM sqlite_master
+                     WHERE (type = 'table' OR type = 'index')
+                       AND name LIKE 'idx_discovered_systems%'
+                       OR (type = 'table' AND name = 'discovered_systems')
+                     ORDER BY name",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+        assert_eq!(
+            schema_objects(&conn),
+            schema_objects(&fresh_conn),
+            "migrated v7 schema must equal fresh-schema v7 schema"
         );
     }
 }

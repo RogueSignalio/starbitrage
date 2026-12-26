@@ -6,6 +6,7 @@ pub mod addr_filter;
 pub mod bandwidth;
 pub mod config;
 pub mod entropy;
+pub mod galaxy;
 pub mod handshake;
 pub mod identity;
 pub mod keepalive;
