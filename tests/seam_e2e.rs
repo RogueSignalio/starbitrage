@@ -373,8 +373,11 @@ max_pending_pre_handshake = 11
 
     // build_handshake_payload: 3.0.0 cutover fields from the migrated config.
     let hs = build_handshake_payload(&cfg);
-    assert_eq!(hs.protocol_version, "1.0.0"); // re-baselined #112 A4 (unified wire suite)
-    assert_eq!(hs.min_compatible, "1.0.0"); // re-baselined #112 A4
+    // RE-BASELINE (SE Run #1692 Chunk 2, #16): our advertised wire version is
+    // 1.1.0 (galaxy + system probe suite); the acceptance floor PRESERVED at
+    // 1.0.0 (Ruling 6A — v0.9.2 peers stay compatible).
+    assert_eq!(hs.protocol_version, "1.1.0");
+    assert_eq!(hs.min_compatible, "1.0.0"); // preserved (MIN_PROTOCOL_VERSION)
     assert_eq!(hs.reachability_intent, ReachabilityIntent::OutboundOnly);
     assert_eq!(hs.claimed_listen_port, None, "no listen addrs -> no claimed port");
     assert!(!hs.relay_capable, "relay_enabled = false -> relay_capable = false");

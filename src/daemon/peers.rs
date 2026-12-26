@@ -130,6 +130,13 @@ pub struct PeerInfo {
     pub node_type: Option<String>,
     /// Phase 3: software version reported in handshake.
     pub peer_software_version: Option<String>,
+    /// #16 (SE Run #1692, TC-016-016): the wire-suite `protocol_version` the
+    /// peer advertised in its verified handshake — `None` for peers whose
+    /// handshake predates the field or that never completed one.  Gates ALL
+    /// outbound `/starbitrage/galaxy` and `/starbitrage/system` traffic via
+    /// [`PeerInfo::supports_galaxy_v1_1`] so legacy `1.0.0` (v0.9.2) peers
+    /// never see an unknown multistream-select negotiation (AC9).
+    pub peer_protocol_version: Option<String>,
     /// #111: how this node can reach this peer (direct / hole-punched /
     /// relay-only / unknown).  Persisted in `peers.json` and rendered in
     /// `node.peers`.
@@ -201,10 +208,37 @@ impl PeerInfo {
             handshake_state: HandshakeState::Pending,
             node_type: None,
             peer_software_version: None,
+            // #16: unknown until a verified handshake advertises it.
+            peer_protocol_version: None,
             reachability: PeerReachability::Unknown,
             // #125: fresh rows carry no connection history yet.
             last_connection_type: None,
         }
+    }
+
+    /// #16 (TC-016-016): whether this peer's advertised wire-suite version
+    /// supports the galaxy catalog (`/starbitrage/galaxy`) and the
+    /// peer-routed system probe (`/starbitrage/system`).
+    ///
+    /// * Purpose: strict capability gate — `sbd` NEVER sends an outbound
+    ///   galaxy/system request to a peer where this returns `false`, so a
+    ///   legacy `1.0.0` (v0.9.2) peer never sees an unknown
+    ///   multistream-select negotiation or `UnsupportedProtocols` failure
+    ///   (AC9).
+    /// * Rule: `true` iff the peer advertised a strictly-parsed semver with
+    ///   `major == 1 && minor >= 1`, or any `major > 1` (future suites are
+    ///   assumed to carry the streams).  `None` (no verified handshake)
+    ///   is `false` — never guess a capability.
+    /// * Side effects: none (pure).
+    pub fn supports_galaxy_v1_1(&self) -> bool {
+        let Some(v) = self.peer_protocol_version.as_deref() else {
+            return false;
+        };
+        // Strict semver comparison (Step 2 §4.1): `version_at_least` rejects
+        // 'v'-prefixed / pre-release / malformed versions outright and
+        // covers the whole rule — major == 1 && minor >= 1, or any future
+        // major (>= 2) which by definition carries the galaxy streams.
+        crate::daemon::protocol::version_at_least(v, "1.1.0")
     }
 
     /// Set the peer's reachability (#111).  Exposed for the `sbd` handshake /
@@ -333,6 +367,8 @@ impl PeerManager {
                     handshake_state: HandshakeState::Pending,
                     node_type: None,
                     peer_software_version: None,
+                    // #16: a synthesized config row carries no handshake.
+                    peer_protocol_version: None,
                     reachability: PeerReachability::Unknown,
                     // #125: a synthesized config row has no connection history.
                     last_connection_type: None,
@@ -902,6 +938,17 @@ impl PeerManager {
         }
     }
 
+    /// #16 (SE Run #1692, TC-016-016): record the wire-suite
+    /// `protocol_version` a peer advertised in its VERIFIED handshake.
+    ///
+    /// * Side effects: mutates the tracked `PeerInfo` (or inserts nothing
+    ///   when the peer is untracked — promotion registers peers first).
+    pub fn set_peer_protocol_version(&mut self, peer_id: &PeerId, protocol_version: String) {
+        if let Some(info) = self.peers.get_mut(peer_id) {
+            info.peer_protocol_version = Some(protocol_version);
+        }
+    }
+
     /// Record a failed handshake for `peer_id`.
     pub fn update_handshake_failure(&mut self, peer_id: &PeerId) {
         if let Some(info) = self.peers.get_mut(peer_id) {
@@ -986,6 +1033,8 @@ impl PeerManager {
             handshake_state: HandshakeState::Pending,
             node_type: None,
             peer_software_version: None,
+            // #16: an announcement first-seen row carries no handshake.
+            peer_protocol_version: None,
             reachability: PeerReachability::Unknown,
             // #125: an announcement first-seen row has no live-connection
             // history yet.
@@ -1176,6 +1225,10 @@ impl PeerManager {
                 reachability: info.reachability,
                 // #125: the last-connection history persists (None -> null).
                 last_connection_type: info.last_connection_type.clone(),
+                // #16: the advertised wire-suite version persists so a
+                // restart does not forget a legacy peer's capability until
+                // the next handshake re-advertises it.
+                peer_protocol_version: info.peer_protocol_version.clone(),
             })
             .collect();
 
@@ -1287,6 +1340,11 @@ impl PeerManager {
                 // legacy v0.9.0 files without the key deserialized as None
                 // (StoredPeer #[serde(default)]).
                 last_connection_type: s.last_connection_type,
+                // #16 (TC-016-016): the stored wire-suite version
+                // round-trips the same way; a fresh v0.9.2 peers.json
+                // without the key loads cleanly as None (supports_galaxy_
+                // v1_1 == false until the peer re-handshakes).
+                peer_protocol_version: s.peer_protocol_version,
             };
             mgr.peers.insert(peer_id, info);
             loaded += 1;
@@ -1338,6 +1396,12 @@ struct StoredPeer {
     /// `None` (zero parse warnings, TC-125-001(b)).
     #[serde(default)]
     last_connection_type: Option<String>,
+    /// #16 (SE Run #1692, TC-016-016): the wire-suite `protocol_version` the
+    /// peer advertised at its last verified handshake.  `#[serde(default)]`
+    /// so a legacy `peers.json` WITHOUT the key loads cleanly as `None`
+    /// (capability unknown → no galaxy/system traffic until re-handshake).
+    #[serde(default)]
+    peer_protocol_version: Option<String>,
 }
 
 // =============================================================================
@@ -2065,6 +2129,8 @@ mod tests {
             handshake_state: HandshakeState::default(),
             node_type: None,
             peer_software_version: None,
+            // #16: exhaustive literal gains the wire-version field.
+            peer_protocol_version: None,
             // #111 (Chunk 2): exhaustive literal gains the new field — this
             // also proves `reachability` exists without is_bootstrap coming back.
             reachability: PeerReachability::Unknown,
@@ -3822,6 +3888,8 @@ mod tests {
                 handshake_state: HandshakeState::Pending,
                 node_type: None,
                 peer_software_version: None,
+                // #16: exhaustive literal gains the wire-version field.
+                peer_protocol_version: None,
                 reachability: PeerReachability::Unknown,
                 // #125: fixture rows carry no connection history.
                 last_connection_type: None,
@@ -4012,6 +4080,8 @@ mod tests {
                 score: 100,
                 node_type: None,
                 peer_software_version: None,
+                // #16: exhaustive literal gains the wire-version field.
+                peer_protocol_version: None,
                 reachability: PeerReachability::Unknown,
                 last_connection_type: None,
             });
@@ -4027,6 +4097,8 @@ mod tests {
                 score: 100,
                 node_type: None,
                 peer_software_version: None,
+                // #16: exhaustive literal gains the wire-version field.
+                peer_protocol_version: None,
                 reachability: PeerReachability::Unknown,
                 last_connection_type: None,
             });
@@ -4165,6 +4237,8 @@ mod tests {
                 score: 100,
                 node_type: Some("homestar".to_string()),
                 peer_software_version: None,
+                // #16: exhaustive literal gains the wire-version field.
+                peer_protocol_version: None,
                 reachability: PeerReachability::Unknown,
                 last_connection_type: None,
             },
@@ -4176,6 +4250,8 @@ mod tests {
                 score: 100,
                 node_type: Some("homestar".to_string()),
                 peer_software_version: None,
+                // #16: exhaustive literal gains the wire-version field.
+                peer_protocol_version: None,
                 reachability: PeerReachability::Unknown,
                 last_connection_type: None,
             },
@@ -4353,6 +4429,8 @@ mod tests {
             score: 100,
             node_type: Some("fallow".to_string()),
             peer_software_version: Some("0.8.0".to_string()),
+            // #16: exhaustive literal gains the wire-version field.
+            peer_protocol_version: None,
             reachability: PeerReachability::Unknown,
             last_connection_type: None,
         }];
@@ -4527,6 +4605,8 @@ mod tests {
                 score: 77,
                 node_type: Some("homestar".to_string()),
                 peer_software_version: None,
+                // #16: exhaustive literal gains the wire-version field.
+                peer_protocol_version: None,
                 reachability: PeerReachability::RelayOnly,
                 last_connection_type: None,
             }];
@@ -4558,6 +4638,8 @@ mod tests {
                     score: 84,
                     node_type: Some("homestar".to_string()),
                     peer_software_version: None,
+                    // #16: exhaustive literal gains the wire-version field.
+                    peer_protocol_version: None,
                     reachability: PeerReachability::Unknown,
                     last_connection_type: None,
                 });
@@ -4749,5 +4831,80 @@ mod tests {
         assert_eq!(reconnected.state, PeerConnectionState::Connected);
         assert_eq!(reconnected.score.value, 84, "reconnect keeps the score");
         assert_eq!(reconnected.node_type.as_deref(), Some("homestar"));
+    }
+
+    // =========================================================================
+    // TC-016-016 (#16, SE Run #1692 Chunk 2): `peer_protocol_version`
+    // capability gating — `supports_galaxy_v1_1()`, `StoredPeer`
+    // `#[serde(default)]` legacy-load, and the save/load round trip.
+    // =========================================================================
+    #[test]
+    fn tc_16_016_peer_protocol_version_capability_gating() {
+        let peer = make_peer();
+
+        // Fresh peer: no verified handshake yet -> NEVER guessed as capable.
+        let mut mgr = PeerManager::new(10);
+        mgr.register(peer);
+        mgr.update_handshake_success(&peer, "homestar".to_string(), "0.9.2".to_string());
+        {
+            let info = mgr.get(&peer).unwrap();
+            assert!(info.peer_protocol_version.is_none(), "no handshake -> no version");
+            assert!(
+                !info.supports_galaxy_v1_1(),
+                "unknown version must gate galaxy traffic OFF"
+            );
+        }
+
+        // A v0.9.2 (1.0.0) peer completes its handshake: version recorded,
+        // capability still OFF (AC9 — legacy peers never see /starbitrage/*).
+        mgr.set_peer_protocol_version(&peer, "1.0.0".to_string());
+        {
+            let info = mgr.get(&peer).unwrap();
+            assert_eq!(info.peer_protocol_version.as_deref(), Some("1.0.0"));
+            assert!(!info.supports_galaxy_v1_1(), "1.0.0 (v0.9.2) peer must NOT receive galaxy traffic");
+        }
+
+        // A 1.1.0 (v0.10.0) peer is capable; future minors and majors too.
+        for capable in ["1.1.0", "1.2.0", "2.0.0"] {
+            mgr.set_peer_protocol_version(&peer, capable.to_string());
+            assert!(
+                mgr.get(&peer).unwrap().supports_galaxy_v1_1(),
+                "{capable} must be treated as galaxy-capable"
+            );
+        }
+        // Garbage / malformed versions gate OFF (never guessed).
+        for bad in ["garbage", "", "1.0", "v1.1.0"] {
+            mgr.set_peer_protocol_version(&peer, bad.to_string());
+            assert!(
+                !mgr.get(&peer).unwrap().supports_galaxy_v1_1(),
+                "{bad:?} must gate galaxy traffic OFF"
+            );
+        }
+
+        // Save/load round trip preserves the advertised version.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("peers-tc-16-016.json");
+        mgr.set_peer_protocol_version(&peer, "1.1.0".to_string());
+        mgr.save(&path).expect("save");
+        let loaded = PeerManager::load(&path, 10);
+        let info = loaded.get(&peer).expect("peer reloads");
+        assert_eq!(
+            info.peer_protocol_version.as_deref(),
+            Some("1.1.0"),
+            "advertised wire version survives the peers.json round trip"
+        );
+        assert!(info.supports_galaxy_v1_1());
+
+        // Legacy peers.json WITHOUT the key loads cleanly as None
+        // (#[serde(default)] — a v0.9.2-era file never blocks startup).
+        let legacy = r#"[{"peer_id":" PeerId","addrs":[],"is_favored":false,"is_auto_favored":false,"score":0,"node_type":"homestar","peer_software_version":"0.9.2","reachability":"unknown"}]"#;
+        let legacy = legacy.replace(" PeerId", &peer.to_string());
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = PeerManager::load(&path, 10);
+        let info = loaded.get(&peer).expect("legacy peer loads");
+        assert!(
+            info.peer_protocol_version.is_none(),
+            "legacy peers.json without the key must load as None (no panic)"
+        );
     }
 }

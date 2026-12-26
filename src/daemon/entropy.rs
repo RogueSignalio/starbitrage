@@ -530,6 +530,28 @@ pub fn sign_with_identity(
     Ok(sig.to_bytes().to_vec())
 }
 
+/// Return the raw 32-byte Ed25519 secret seed of the node identity.
+///
+/// * Purpose (#16, SE Run #1692 Chunk 2): galaxy announcements and clock
+///   attestations sign under domain-separated labels via `crypto::sign`,
+///   which takes the raw secret — the domain-free path `sign_with_identity`
+///   cannot express.
+/// * Errors: the identity keypair is not Ed25519 (never on this network).
+pub fn secret_from_identity(
+    identity: &crate::daemon::identity::NodeIdentity,
+) -> anyhow::Result<[u8; 32]> {
+    let ed_kp = identity
+        .keypair
+        .clone()
+        .try_into_ed25519()
+        .map_err(|_| anyhow::anyhow!("node keypair is not Ed25519"))?;
+    let secret_key = ed_kp.secret();
+    let sk: [u8; 32] = secret_key.as_ref()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 secret key must be exactly 32 bytes"))?;
+    Ok(sk)
+}
+
 /// Return the 32-byte Ed25519 public key from the node identity.
 pub fn pubkey_from_identity(
     identity: &crate::daemon::identity::NodeIdentity,
@@ -541,6 +563,32 @@ pub fn pubkey_from_identity(
         .try_into_ed25519()
         .map_err(|_| anyhow::anyhow!("node keypair public key is not Ed25519"))?;
     Ok(pub_key.to_bytes())
+}
+
+/// Sort verification signatures ascending by `provider_index` and derive
+/// the matching `provider_pubkeys` vector STRICTLY from those sorted
+/// entries.
+///
+/// * Purpose (SE Run #1692 Step 2 §2.1 Subtlety 2 / TC-016-014):
+///   `finalize_genesis_certificate` must sign and persist exactly the set
+///   of verified signers — never the broader "revealed entropy" set —
+///   ordered by `provider_index`, so a certificate assembled under partial
+///   Phase-3 timeouts (a provider that revealed entropy but never returned a
+///   verification signature) round-trips identically through SQLite
+///   (`genesis_providers` rows are loaded `ORDER BY provider_index`) and
+///   through remote `verify_genesis_certificate`.
+/// * Inputs: `sigs` — verification signatures in ARRIVAL order (arbitrary).
+/// * Output: `(sorted_sigs, provider_pubkeys)` where `provider_pubkeys[k]`
+///   is `sorted_sigs[k].provider_pubkey` — the exact pairing the genesis
+///   certificate payload signs over.
+/// * Side effects: none (pure; consumes and reorders the input vector).
+pub fn sorted_verified_provider_set(
+    sigs: Vec<VerificationSignatureData>,
+) -> (Vec<VerificationSignatureData>, Vec<Vec<u8>>) {
+    let mut sorted = sigs;
+    sorted.sort_by_key(|s| s.provider_index);
+    let provider_pubkeys = sorted.iter().map(|s| s.provider_pubkey.clone()).collect();
+    (sorted, provider_pubkeys)
 }
 
 /// Verify an Ed25519 signature.
@@ -1544,5 +1592,169 @@ mod tests {
             &n1[8..], &n2[8..],
             "Random parts of two independent nonces must differ"
         );
+    }
+
+    // =========================================================================
+    // TC-016-014 (SE Run #1692 Chunk 2, Step 2 Subtlety 2): partial-timeout
+    // finalize_genesis_certificate provider-order round-trip.
+    // =========================================================================
+    //
+    // Scenario: 3 providers (P0, P1, P2) reveal entropy in Phase 1b.  In
+    // Phase 3, P1 times out (no verification signature); P2 responds first
+    // (provider_index 2), then P0 (provider_index 0).  The finalized
+    // certificate must carry verification_signatures sorted ascending by
+    // provider_index ([0, 2]) with provider_pubkeys derived STRICTLY from
+    // those sorted signers, and must round-trip through SQLite
+    // (genesis_providers reload ORDER BY provider_index) and remote
+    // verify_genesis_certificate.
+    #[test]
+    fn tc_16_014_partial_timeout_provider_order_round_trip() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        fn label_key(label: &str) -> ([u8; 32], [u8; 32]) {
+            let sk: [u8; 32] = crate::crypto::shake256(label.as_bytes(), 32)
+                .as_slice()
+                .try_into()
+                .unwrap();
+            (sk, crate::crypto::pubkey_from_secret(&sk))
+        }
+
+        let (node_sk, node_pk) = label_key("tc-16-014-node");
+        let (p0_sk, p0_pk) = label_key("tc-16-014-provider-0");
+        let (p1_sk, p1_pk) = label_key("tc-16-014-provider-1");
+        let (p2_sk, p2_pk) = label_key("tc-16-014-provider-2");
+
+        let genome = vec![0x5Au8; 128];
+        let nonce = vec![0x77u8; 16];
+        let genome_hash = sha256_bytes(&genome);
+
+        // Arrival order under the partial timeout: P2 first, then P0.
+        // P1 (timed out) contributes NO verification signature.
+        let sig_at = |sk: &[u8; 32], pk: &[u8], idx: u32, ts: u64| VerificationSignatureData {
+            genome_hash: genome_hash.clone(),
+            node_pubkey: node_pk.to_vec(),
+            provider_pubkey: pk.to_vec(),
+            provider_index: idx,
+            timestamp: ts,
+            signature: SigningKey::from_bytes(sk)
+                .sign(&build_verification_signed_payload(
+                    &genome_hash,
+                    &node_pk,
+                    pk,
+                    idx,
+                    ts,
+                ))
+                .to_bytes()
+                .to_vec(),
+        };
+        let arrival_order_sigs = vec![
+            sig_at(&p2_sk, &p2_pk, 2, 1_700_000_002),
+            sig_at(&p0_sk, &p0_pk, 0, 1_700_000_000),
+        ];
+
+        // The production finalize path: sort + derive pubkeys from signers.
+        let (sorted_sigs, provider_pubkeys) = sorted_verified_provider_set(arrival_order_sigs.clone());
+        // Sorted ascending: [0, 2]; timed-out P1 absent everywhere.
+        assert_eq!(
+            sorted_sigs.iter().map(|s| s.provider_index).collect::<Vec<_>>(),
+            vec![0, 2],
+            "verification_signatures must be sorted ascending by provider_index"
+        );
+        // provider_pubkeys derive STRICTLY from the sorted signers — never
+        // from the broader revealed-entropy set (which would include P1).
+        assert_eq!(
+            provider_pubkeys,
+            vec![p0_pk.to_vec(), p2_pk.to_vec()],
+            "provider_pubkeys must pair 1:1 with the sorted verified signers"
+        );
+        // Kill-check: the timed-out provider P1 is excluded from the signed
+        // pubkey set entirely (it revealed entropy but never verified).
+        assert!(
+            !provider_pubkeys.contains(&p1_pk.to_vec()),
+            "timed-out P1 must not appear in provider_pubkeys"
+        );
+        let _ = p1_sk; // P1's secret exists but is never used to sign (timed out).
+
+        // Node self-signature over the SORTED pairing (the finalize path).
+        let cert_payload =
+            build_certificate_signed_payload(&genome, &nonce, &provider_pubkeys, &sorted_sigs);
+        let node_signature = SigningKey::from_bytes(&node_sk)
+            .sign(&cert_payload)
+            .to_bytes()
+            .to_vec();
+        let cert = GenesisCertificate {
+            genome: genome.clone(),
+            nonce: nonce.clone(),
+            node_pubkey: node_pk.to_vec(),
+            provider_pubkeys,
+            verification_signatures: sorted_sigs.clone(),
+            node_signature,
+            strength: cert_strength(2),
+        };
+
+        // Round-trip through SQLite: store via the production
+        // store_genesis_certificate, reload via load_genesis_certificate
+        // (which orders genesis_providers by provider_index ASC).
+        let conn = crate::storage::init_db(":memory:").expect("schema v7 db");
+        conn.execute(
+            "INSERT INTO systems (name, star_genome, entropy_pool, node_pubkey, nonce, status)
+             VALUES ('tc-16-014-sys', ?1, ?2, ?3, ?4, 'homestar')",
+            rusqlite::params![genome, vec![0u8; 64], node_pk, vec![0u8; 16]],
+        )
+        .unwrap();
+        let system_id = conn.last_insert_rowid();
+        let provider_entries: Vec<crate::storage::ProviderEntry> = sorted_sigs
+            .iter()
+            .map(|sig| crate::storage::ProviderEntry {
+                provider_pubkey: sig.provider_pubkey.clone(),
+                provider_index: sig.provider_index,
+                genome_hash: sig.genome_hash.clone(),
+                verification_signature: Some(sig.signature.clone()),
+                verified_at: Some(sig.timestamp as i64),
+            })
+            .collect();
+        crate::storage::store_genesis_certificate(
+            &conn,
+            system_id,
+            &genome,
+            &nonce,
+            &node_pk,
+            Some(&cert.node_signature),
+            cert.strength.as_str(),
+            1_700_000_010,
+            &provider_entries,
+        )
+        .unwrap();
+
+        let reloaded = crate::storage::load_genesis_certificate(&conn, system_id)
+            .expect("load query")
+            .expect("certificate row exists");
+        // Reload order is provider_index ASC: [0, 2] — identical to the
+        // signed pairing (this is the exact divergence the fix removes).
+        let reloaded_indices: Vec<i64> = reloaded["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["provider_index"].as_i64().unwrap())
+            .collect();
+        assert_eq!(reloaded_indices, vec![0, 2]);
+        let reloaded_pubkeys: Vec<String> = reloaded["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["provider_pubkey"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            reloaded_pubkeys,
+            vec![hex::encode(p0_pk), hex::encode(p2_pk)]
+        );
+
+        // Remote verification with only certificate data.
+        let result = verify_genesis_certificate(&cert).expect("verify returns a result");
+        assert!(result.valid, "round-tripped cert must verify: {:?}", result.issues);
+        assert!(result.node_signature_valid, "node self-signature must validate");
+        assert_eq!(result.provider_results.len(), 2, "exactly the 2 verified signers");
+        assert!(result.provider_results.iter().all(|r| r.signature_valid));
+        assert_eq!(result.strength, CertStrength::Weak, "2 sigs → Weak");
     }
 }

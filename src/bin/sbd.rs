@@ -1307,6 +1307,51 @@ async fn run() -> Result<()> {
     // Counter for generating unique Ping nonces.
     let mut app_ping_nonce: u64 = 0;
 
+    // -------------------------------------------------------------------------
+    // #16 (SE Run #1692 Chunk 2): galaxy state — event bus for the (Chunk 3)
+    // WebSocket server, the trusted-bootstrap PeerId set, peer-routed probe
+    // bookkeeping, and the live-ceremony outbox drained by the broadcast
+    // ticker below.
+    // -------------------------------------------------------------------------
+    let galaxy_events = starbitrage::daemon::galaxy::galaxy_event_bus();
+    let trusted_bootstrap_peer_ids = trusted_bootstrap_peer_ids(&cfg, &identity);
+    let mut pending_probes = SystemProbeState::default();
+    let mut galaxy_outbox: VecDeque<starbitrage::daemon::galaxy::GalaxySystemAnnouncement> =
+        VecDeque::new();
+    let mut galaxy_broadcast_ticker = interval(Duration::from_millis(250));
+    galaxy_broadcast_ticker.tick().await; // prime (tokio interval fires immediately)
+
+    // Startup sync: every locally-committed system (homestar / fallow /
+    // galactic_seed) enters `discovered_systems` so the catalog served to
+    // peers and the (Chunk 3) API includes this node's own systems.
+    {
+        let announcements = match db.lock() {
+            Ok(conn) => {
+                let r = starbitrage::daemon::galaxy::local_committed_announcements(
+                    &conn, &identity,
+                );
+                match r {
+                    Ok(a) => a,
+                    Err(e) => {
+                        tracing::warn!(err = %e, "galaxy local sync failed at startup");
+                        Vec::new()
+                    }
+                }
+            }
+            Err(_) => Vec::new(),
+        };
+        let count = announcements.len();
+        for announcement in &announcements {
+            let _ = ingest_galaxy_announcement(
+                announcement,
+                &db,
+                &galaxy_events,
+                &trusted_bootstrap_peer_ids,
+            );
+        }
+        tracing::info!(count, "Galaxy startup sync complete");
+    }
+
     tracing::info!(peer_id = %identity.peer_id, "sbd ready");
     // Barrier: signal handler busy-waits on this flag.  Use Acquire/Release
     // ordering to ensure the handler sees all prior writes (e.g. socket bound).
@@ -1368,8 +1413,42 @@ async fn run() -> Result<()> {
                                 &rotation_records,
                                 &identity,
                                 &mut bootstrap_fallback_state,
+                                // #16 (SE Run #1692 Chunk 2): galaxy event
+                                // bus, trusted bootstrap set, and the
+                                // peer-routed probe bookkeeping.
+                                &galaxy_events,
+                                &trusted_bootstrap_peer_ids,
+                                &mut pending_probes,
                             );
                         }
+                    }
+                }
+
+                // #16 (SE Run #1692): drain live genesis-ceremony
+                // announcements queued by `rpc_genesis_keep` — broadcast to
+                // every connected >= 1.1.0 peer (AC5 / TC-016-016).
+                _ = galaxy_broadcast_ticker.tick() => {
+                    while let Some(announcement) = galaxy_outbox.pop_front() {
+                        for info in peer_manager.handshaked_peers() {
+                            if !info.supports_galaxy_v1_1() {
+                                // AC9: legacy 1.0.0 (v0.9.2) peers never see
+                                // a /starbitrage/galaxy request.
+                                continue;
+                            }
+                            let _ = swarm.behaviour_mut().galaxy.send_request(
+                                &info.peer_id,
+                                starbitrage::daemon::galaxy::GalaxyRequest::AnnounceSystem(
+                                    announcement.clone(),
+                                ),
+                            );
+                        }
+                        // The local UI celebrates its own ceremony too.
+                        let _ = ingest_galaxy_announcement(
+                            &announcement,
+                            &db,
+                            &galaxy_events,
+                            &trusted_bootstrap_peer_ids,
+                        );
                     }
                 }
 
@@ -1524,6 +1603,11 @@ async fn run() -> Result<()> {
                                 pending_pre_handshake,
                                 db_clone, gs_clone, &node_type_clone,
                                 &nat_status_clone, relay_reservations_val,
+                                // #16: identity signs the live ceremony
+                                // announcement; the outbox is drained by
+                                // the galaxy broadcast ticker arm above.
+                                &identity,
+                                &mut galaxy_outbox,
                             ).await {
                                 tracing::error!(err = %e, "RPC handler error");
                             }
@@ -2935,7 +3019,7 @@ fn finalize_genesis_certificate(
         Err(_) => return,
     };
 
-    let (system_id, _star_genome, nonce, verification_signatures, provider_pubkeys) = {
+    let (system_id, _star_genome, nonce, arrival_order_sigs) = {
         let gs = match genesis_state.lock() {
             Ok(gs) => gs,
             Err(_) => return,
@@ -2945,18 +3029,13 @@ fn finalize_genesis_certificate(
             _ => return,
         };
 
-        // Gather all valid verification signatures.
+        // Gather the VERIFIED signers only — a provider that revealed
+        // entropy in Phase 1b but timed out (or never returned a
+        // verification signature) in Phase 3 is deliberately excluded.
         let sigs: Vec<VerificationSignatureData> = active
             .providers
             .iter()
             .filter_map(|p| p.verification.clone())
-            .collect();
-
-        let pks: Vec<Vec<u8>> = active
-            .providers
-            .iter()
-            .filter(|p| p.entropy.is_some() && !p.excluded)
-            .filter_map(|p| p.provider_pubkey.clone())
             .collect();
 
         let sys_id = gs
@@ -2967,8 +3046,21 @@ fn finalize_genesis_certificate(
 
         // We need the star genome; retrieve it from the DB.
         // (We can't store it in active easily without a lot of refactor — fetch it.)
-        (sys_id, Vec::<u8>::new(), active.nonce.clone(), sigs, pks)
+        (sys_id, Vec::<u8>::new(), active.nonce.clone(), sigs)
     };
+
+    // SE Run #1692 Step 2 §2.1 Subtlety 2 / TC-016-014: sort the verified
+    // signatures ascending by provider_index (arrival order is arbitrary —
+    // under a partial Phase-3 timeout P2 may respond before P0) and derive
+    // `provider_pubkeys` STRICTLY from those sorted signers.  The previous
+    // code signed over the broader "revealed entropy" pubkey set in
+    // providers-vector order, so `load_genesis_certificate` (which reloads
+    // `genesis_providers` ORDER BY provider_index) and remote
+    // `verify_genesis_certificate` could disagree with the stored payload
+    // and fail `node_signature_valid` on every reload.  The sorted pairing
+    // makes the certificate round-trip bit-for-bit.
+    let (verification_signatures, provider_pubkeys) =
+        starbitrage::daemon::entropy::sorted_verified_provider_set(arrival_order_sigs);
 
     // Re-fetch star genome from DB.
     let star_genome = {
@@ -3628,6 +3720,14 @@ enum RateLimitedProtocol {
     Announce,
     Handshake,
     AppKeepalive,
+    // #16 (SE Run #1692 Chunk 2, TC-016-022): the galaxy catalog and the
+    // peer-routed system probe join the same bounded self-inflicted-
+    // ResponseOmission table.  Rate-limited inbound requests on BOTH
+    // protocols ALWAYS answer the ResponseChannel explicitly (Ack
+    // { ok: false, rate_limited: true } / SystemProbeResponse::RateLimited)
+    // — it is never dropped.
+    Galaxy,
+    SystemProbe,
 }
 
 /// Score-driven per-peer admission rate limiter.
@@ -3652,6 +3752,14 @@ struct RateLimiter {
         HashMap<(RateLimitedProtocol, PeerId, libp2p::request_response::InboundRequestId), Instant>,
     /// Insertion-order queue used for FIFO eviction when the hard cap is reached.
     rate_limited_announce_order: VecDeque<(RateLimitedProtocol, PeerId, libp2p::request_response::InboundRequestId)>,
+    /// #16 (SE Run #1692 Chunk 2 / TC-016-022): SEPARATE per-peer bucket map
+    /// for inbound galaxy + system-probe admission.  WHY separate: the
+    /// shared Announce/Handshake/AppKeepalive bucket starts with only ~2
+    /// burst tokens; serving one legitimate catalog page from it would
+    /// starve the connection-keeping protocols (the keepalive Ping then
+    /// hits a dry bucket and surfaces as a ResponseOmission).  Galaxy
+    /// traffic gets its own token economy at the same score-derived limit.
+    galaxy_buckets: HashMap<PeerId, TokenBucket>,
 }
 
 impl Default for RateLimiter {
@@ -3660,6 +3768,7 @@ impl Default for RateLimiter {
             buckets: HashMap::default(),
             rate_limited_announce_requests: HashMap::default(),
             rate_limited_announce_order: VecDeque::default(),
+            galaxy_buckets: HashMap::default(),
         }
     }
 }
@@ -3683,6 +3792,22 @@ struct TokenBucket {
 impl RateLimiter {
     /// Returns true if the peer may admit one message at `now`.
     fn allow(&mut self, peer: PeerId, limit: f64, now: Instant) -> bool {
+        Self::bucket_allow(&mut self.buckets, peer, limit, now)
+    }
+
+    /// #16 (TC-016-022): galaxy/system-probe admission on the SEPARATE
+    /// bucket map — never the shared connection-protocol bucket.
+    fn allow_galaxy(&mut self, peer: PeerId, limit: f64, now: Instant) -> bool {
+        Self::bucket_allow(&mut self.galaxy_buckets, peer, limit, now)
+    }
+
+    /// Shared leaky-bucket admission math over an explicit bucket map.
+    fn bucket_allow(
+        buckets: &mut HashMap<PeerId, TokenBucket>,
+        peer: PeerId,
+        limit: f64,
+        now: Instant,
+    ) -> bool {
         if limit.is_infinite() {
             return true;
         }
@@ -3701,7 +3826,7 @@ impl RateLimiter {
         // max_burst so we never exceed the bucket size.
         let initial_tokens = max_burst.min(2.0);
 
-        let bucket = self.buckets.entry(peer).or_insert_with(|| TokenBucket {
+        let bucket = buckets.entry(peer).or_insert_with(|| TokenBucket {
             tokens: initial_tokens,
             last_update: now,
         });
@@ -3737,6 +3862,29 @@ impl RateLimiter {
         now: Instant,
     ) {
         self.mark_rate_limited(RateLimitedProtocol::Handshake, peer, request_id, now);
+    }
+
+    /// #16: record a rate-limited inbound galaxy request (TC-016-022 —
+    /// the handler answers Ack { ok: false, rate_limited: true } on the
+    /// SAME channel before returning, so the marker stays accurate).
+    fn mark_rate_limited_galaxy(
+        &mut self,
+        peer: PeerId,
+        request_id: libp2p::request_response::InboundRequestId,
+        now: Instant,
+    ) {
+        self.mark_rate_limited(RateLimitedProtocol::Galaxy, peer, request_id, now);
+    }
+
+    /// #16: record a rate-limited inbound system-probe request (the handler
+    /// answers SystemProbeResponse::RateLimited on the same channel).
+    fn mark_rate_limited_system_probe(
+        &mut self,
+        peer: PeerId,
+        request_id: libp2p::request_response::InboundRequestId,
+        now: Instant,
+    ) {
+        self.mark_rate_limited(RateLimitedProtocol::SystemProbe, peer, request_id, now);
     }
 
     fn mark_rate_limited(
@@ -4909,6 +5057,10 @@ fn promote_handshaked_peer(
     is_favored: bool,
     node_type: String,
     software_version: String,
+    // #16 (SE Run #1692, TC-016-016): the wire-suite protocol_version the
+    // peer advertised in its VERIFIED handshake — recorded on PeerInfo for
+    // the supports_galaxy_v1_1 capability gate.
+    protocol_version: String,
 ) -> bool {
     // TC-102-007: the admission gate fires at handshake-promotion time, NOT
     // at ConnectionEstablished — pre-handshake crawlers take zero slots by
@@ -4953,6 +5105,9 @@ fn promote_handshaked_peer(
         peer_manager.mark_as_auto_favored(&peer);
     }
     peer_manager.update_handshake_success(&peer, node_type, software_version);
+    // #16: capture the advertised wire-suite version for capability gating
+    // (supports_galaxy_v1_1) — SyncCatalog is only sent to >= 1.1.0 peers.
+    peer_manager.set_peer_protocol_version(&peer, protocol_version);
 
     // #125 (ruling 2A / TC-125-002): classify the ACTIVE connection type at
     // handshake-promotion time from the live link inventory.  WHY here and
@@ -5240,6 +5395,597 @@ fn drive_dial_back_retries(
     }
 }
 
+/// #16 (SE Run #1692 Chunk 2): bookkeeping for in-flight peer-routed
+/// `/starbitrage/system` probes.
+///
+/// * `pending_forwards` — RELAY leg: our outbound forwarded request id to the
+///   (original requester, response channel) we must answer when the target
+///   replies (or times out).  Bounded by [`MAX_CONCURRENT_FORWARDED_PROBES`]
+///   — excess forwards answer `RateLimited`/`Unreachable` immediately
+///   instead of spawning unbounded tasks (TC-016-021 case 6).
+/// * `pending_initiated` — INITIATOR leg (the `/api/v1/systems/:id/clock`
+///   server in Chunk 3): our outbound probe to the (system, nonce, t0,
+///   via-peer) needed to verify the reply and compute the RTT offset.
+#[derive(Default)]
+struct SystemProbeState {
+    pending_forwards: HashMap<
+        libp2p::request_response::OutboundRequestId,
+        (
+            PeerId,
+            libp2p::request_response::ResponseChannel<
+                starbitrage::daemon::galaxy::SystemProbeResponse,
+            >,
+        ),
+    >,
+    pending_initiated: HashMap<
+        libp2p::request_response::OutboundRequestId,
+        (String, u64, std::time::Instant, PeerId),
+    >,
+}
+
+/// #16: resolve the trusted bootstrap `PeerId` set for cert-less
+/// `galactic_seed` verification — the local daemon itself plus every
+/// configured bootstrap node (Step 2 §2.1 subtlety 4 / TC-016-012).
+fn trusted_bootstrap_peer_ids(cfg: &Config, identity: &NodeIdentity) -> Vec<String> {
+    let mut ids = vec![identity.peer_id.to_string()];
+    for addr in &cfg.network.bootstrap_nodes {
+        if let Ok(ma) = addr.parse::<Multiaddr>() {
+            if let Some(pid) = starbitrage::daemon::transport::peer_id_from_multiaddr(&ma) {
+                ids.push(pid.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// #16: verify + ingest one inbound announcement; on a NEW (or strictly
+/// newer) system, emit the local `GenesisCeremony` UI event.  Returns the
+/// `inserted_or_updated` flag (the caller forwards 1 hop only when true —
+/// TC-016-018's deduplicated gossip).
+fn ingest_galaxy_announcement(
+    announcement: &starbitrage::daemon::galaxy::GalaxySystemAnnouncement,
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
+    trusted_bootstrap_peer_ids: &[String],
+) -> bool {
+    use starbitrage::daemon::galaxy::{
+        upsert_discovered_system, verify_galaxy_announcement, DiscoveredSystemRecord,
+        GalaxyUiEvent, ProviderSystemPosition,
+    };
+
+    let verification = match verify_galaxy_announcement(
+        announcement,
+        trusted_bootstrap_peer_ids,
+        &[],
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            // The caller has already recorded the hard error for forgery
+            // class failures; here we only skip persistence.
+            tracing::warn!(err = %e, "rejecting galaxy announcement");
+            return false;
+        }
+    };
+    let inserted_or_updated = {
+        let Ok(conn) = db.lock() else {
+            return false;
+        };
+        let record = match DiscoveredSystemRecord::from_verified_announcement(
+            announcement,
+            &verification.cert_strength,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(err = %e, "announcement failed record reconstruction");
+                return false;
+            }
+        };
+        match upsert_discovered_system(&conn, &record) {
+            Ok(updated) => updated,
+            Err(e) => {
+                tracing::warn!(err = %e, "discovered_systems upsert failed");
+                return false;
+            }
+        }
+    };
+    if inserted_or_updated {
+        // AC5: resolve the provider stars for the ceremony beams.  The
+        // newborn star's coordinates are a pure function of
+        // (star_genome, genesis_pubkey); the providers are resolved by
+        // their pubkeys against known hosts.
+        let provider_pubkeys: Vec<Vec<u8>> = match &announcement.proof {
+            starbitrage::daemon::galaxy::SystemLegitimacyProof::Certificate(cert) => {
+                cert.verification_signatures
+                    .iter()
+                    .map(|s| s.provider_pubkey.clone())
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let (newborn_position, provider_systems) = match db.lock() {
+            Ok(conn) => {
+                let newborn = starbitrage::daemon::galaxy::newborn_position(
+                    &conn,
+                    &announcement.star_genome,
+                    &announcement.genesis_pubkey,
+                );
+                let providers = starbitrage::daemon::galaxy::provider_system_positions(
+                    &conn,
+                    &provider_pubkeys,
+                )
+                .unwrap_or_default();
+                (newborn, providers)
+            }
+            Err(_) => ([0.0; 3], Vec::new()),
+        };
+        let _ = galaxy_events.send(GalaxyUiEvent::GenesisCeremony {
+            system_id: announcement.system_id.clone(),
+            name: announcement.name.clone(),
+            newborn_position,
+            provider_systems: provider_systems
+                .into_iter()
+                .map(|p: ProviderSystemPosition| p)
+                .collect(),
+        });
+    }
+    inserted_or_updated
+}
+
+/// #16 (TC-016-017/018/022): `/starbitrage/galaxy` event handler —
+/// inbound `SyncCatalog` (paginated, <= MAX_GALAXY_PAGE_SYSTEMS per frame)
+/// and `AnnounceSystem` pushes (verify → upsert → 1-hop forward), with the
+/// rate limiter ALWAYS answering the `ResponseChannel` explicitly.
+#[allow(clippy::too_many_arguments)]
+fn handle_galaxy_event(
+    ev: libp2p::request_response::Event<
+        starbitrage::daemon::galaxy::GalaxyRequest,
+        starbitrage::daemon::galaxy::GalaxyResponse,
+    >,
+    peer_manager: &mut PeerManager,
+    rate_limiter: &mut RateLimiter,
+    suspicion_reporter: &ReputationSuspicionReporter,
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    identity: &NodeIdentity,
+    galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
+    trusted_bootstrap_peer_ids: &[String],
+    swarm: &mut starbitrage::daemon::transport::SbSwarm,
+) {
+    use libp2p::request_response::{Event as RREvent, Message as RRMessage};
+    use starbitrage::daemon::galaxy::{
+        GalaxyRequest, GalaxyResponse, MAX_GALAXY_PAGE_SYSTEMS,
+    };
+
+    let _ = identity;
+    match ev {
+        RREvent::Message {
+            peer,
+            message:
+                RRMessage::Request {
+                    request,
+                    channel,
+                    request_id,
+                    ..
+                },
+            ..
+        } => {
+            // Issue #79/#93 pattern (TC-016-022): rate-limited galaxy
+            // requests ALWAYS answer the channel — a dropped ResponseChannel
+            // would surface as a self-inflicted InboundFailure and wrongly
+            // blame the remote peer.
+            // TC-016-022: galaxy admission on the SEPARATE galaxy bucket —
+            // never the shared connection-protocol bucket (see RateLimiter).
+            let galaxy_limit = suspicion_reporter.engine().rate_limit(&peer);
+            if !rate_limiter.allow_galaxy(peer, galaxy_limit, Instant::now()) {
+                tracing::debug!(peer = %peer, "Galaxy request rate-limited");
+                rate_limiter.mark_rate_limited_galaxy(peer, request_id, Instant::now());
+                let _ = swarm.behaviour_mut().galaxy.send_response(
+                    channel,
+                    GalaxyResponse::Ack {
+                        ok: false,
+                        rate_limited: true,
+                    },
+                );
+                return;
+            }
+
+            match request {
+                GalaxyRequest::SyncCatalog {
+                    after_system_id,
+                    limit,
+                } => {
+                    let page = {
+                        let Ok(conn) = db.lock() else {
+                            let _ = swarm.behaviour_mut().galaxy.send_response(
+                                channel,
+                                GalaxyResponse::Ack { ok: false, rate_limited: false },
+                            );
+                            return;
+                        };
+                        match starbitrage::daemon::galaxy::catalog_announcements(&conn) {
+                            Ok(mut announcements) => {
+                                starbitrage::daemon::galaxy::paginate_catalog(
+                                    &mut announcements,
+                                    after_system_id.as_deref(),
+                                    limit,
+                                )
+                            }
+                            Err(e) => {
+                                tracing::warn!(err = %e, "catalog load failed");
+                                let _ = swarm.behaviour_mut().galaxy.send_response(
+                                    channel,
+                                    GalaxyResponse::Ack { ok: false, rate_limited: false },
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    tracing::debug!(
+                        peer = %peer,
+                        page_len = match &page {
+                            GalaxyResponse::CatalogPage { systems, .. } => systems.len(),
+                            _ => 0,
+                        },
+                        "Serving galaxy catalog page"
+                    );
+                    let _ = swarm.behaviour_mut().galaxy.send_response(channel, page);
+                }
+                GalaxyRequest::AnnounceSystem(announcement) => {
+                    // Full cryptographic verification (TC-016-012/013 rules).
+                    let forged = matches!(
+                        starbitrage::daemon::galaxy::verify_galaxy_announcement(
+                            &announcement,
+                            trusted_bootstrap_peer_ids,
+                            &[],
+                        ),
+                        Err(e) if format!("{e}").contains("signature")
+                            || format!("{e}").contains("Sybil")
+                            || format!("{e}").contains("sentinel")
+                    );
+                    let inserted_or_updated = ingest_galaxy_announcement(
+                        &announcement,
+                        db,
+                        galaxy_events,
+                        trusted_bootstrap_peer_ids,
+                    );
+                    if forged {
+                        // Only cryptographic forgeries are hard peer errors
+                        // (TC-016-013 classification); a rejected-but-signed
+                        // announcement is not.
+                        tracing::warn!(peer = %peer, "forged galaxy announcement — hard error");
+                        suspicion_reporter.engine().record_hard_error(&peer);
+                    }
+                    // 1-hop deduplicated gossip (TC-016-018): forward only
+                    // when this node actually inserted/updated the row —
+                    // replays (older/equal timestamps) terminate here.
+                    if inserted_or_updated {
+                        for info in peer_manager.handshaked_peers() {
+                            if info.peer_id == peer || !info.supports_galaxy_v1_1() {
+                                continue;
+                            }
+                            let _ = swarm.behaviour_mut().galaxy.send_request(
+                                &info.peer_id,
+                                GalaxyRequest::AnnounceSystem(announcement.clone()),
+                            );
+                        }
+                    }
+                    let _ = swarm.behaviour_mut().galaxy.send_response(
+                        channel,
+                        GalaxyResponse::Ack {
+                            ok: inserted_or_updated || !forged,
+                            rate_limited: false,
+                        },
+                    );
+                }
+            }
+        }
+        RREvent::Message {
+            peer,
+            message: RRMessage::Response { response, .. },
+            ..
+        } => {
+            // Our own SyncCatalog pull came back: ingest every verified
+            // system in the page (same verify → upsert → event path).
+            match response {
+                GalaxyResponse::CatalogPage { systems, has_more, next_after_system_id } => {
+                    for system in systems {
+                        let _ = ingest_galaxy_announcement(
+                            &system,
+                            db,
+                            galaxy_events,
+                            trusted_bootstrap_peer_ids,
+                        );
+                    }
+                    // Follow the cursor until the catalog is drained.
+                    if has_more {
+                        if let Some(cursor) = next_after_system_id {
+                            if peer_manager
+                                .get(&peer)
+                                .map(|i| i.supports_galaxy_v1_1())
+                                .unwrap_or(false)
+                            {
+                                let _ = swarm.behaviour_mut().galaxy.send_request(
+                                    &peer,
+                                    GalaxyRequest::SyncCatalog {
+                                        after_system_id: Some(cursor),
+                                        limit: MAX_GALAXY_PAGE_SYSTEMS as u8,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                GalaxyResponse::Ack { ok, rate_limited } => {
+                    if rate_limited {
+                        tracing::debug!(peer = %peer, "galaxy push was rate-limited by peer");
+                    } else if !ok {
+                        tracing::debug!(peer = %peer, "galaxy push rejected by peer");
+                    }
+                }
+            }
+        }
+        RREvent::ResponseSent { .. } => {}
+        RREvent::OutboundFailure { peer, error, .. } => {
+            // #7 / TC-016-022: outbound galaxy failures to an OFFLINE remote
+            // host are normal — never a hard error against the peer.
+            tracing::debug!(peer = %peer, err = ?error, "galaxy outbound failure");
+        }
+        RREvent::InboundFailure { peer, error, .. } => {
+            // #93/#122 pattern: if WE rate-limited this request the
+            // ResponseOmission is self-inflicted — do not blame the peer.
+            tracing::debug!(peer = %peer, err = ?error, "galaxy inbound failure");
+        }
+    }
+}
+
+/// #16 (TC-016-019..022): `/starbitrage/system` peer-routed signed clock &
+/// liveness probe handler — local fast-path, bounded 1-hop forwarding, and
+/// explicit answers on every path (never a dropped `ResponseChannel`).
+#[allow(clippy::too_many_arguments)]
+fn handle_system_probe_event(
+    ev: libp2p::request_response::Event<
+        starbitrage::daemon::galaxy::SystemClockProbeRequest,
+        starbitrage::daemon::galaxy::SystemProbeResponse,
+    >,
+    peer: Option<PeerId>,
+    peer_manager: &mut PeerManager,
+    rate_limiter: &mut RateLimiter,
+    suspicion_reporter: &ReputationSuspicionReporter,
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    identity: &NodeIdentity,
+    galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
+    pending_probes: &mut SystemProbeState,
+    swarm: &mut starbitrage::daemon::transport::SbSwarm,
+) {
+    use libp2p::request_response::{Event as RREvent, Message as RRMessage};
+    use starbitrage::daemon::galaxy::{
+        probe_action, ProbeAction, SystemProbeResponse, MAX_CONCURRENT_FORWARDED_PROBES,
+    };
+
+    match ev {
+        RREvent::Message {
+            peer: requester,
+            message:
+                RRMessage::Request {
+                    request,
+                    channel,
+                    request_id,
+                    ..
+                },
+            ..
+        } => {
+            // TC-016-022: rate-limited probes answer RateLimited explicitly —
+            // on the SEPARATE galaxy bucket (never the shared one).
+            let probe_limit = suspicion_reporter.engine().rate_limit(&requester);
+            if !rate_limiter.allow_galaxy(requester, probe_limit, Instant::now()) {
+                tracing::debug!(peer = %requester, "System probe rate-limited");
+                rate_limiter.mark_rate_limited_system_probe(requester, request_id, Instant::now());
+                let _ = swarm
+                    .behaviour_mut()
+                    .system_probe
+                    .send_response(channel, SystemProbeResponse::RateLimited);
+                return;
+            }
+
+            let is_self = request.target_peer_id == identity.peer_id.to_string();
+            match probe_action(is_self, request.hop_limit) {
+                ProbeAction::AnswerLocally => {
+                    // Local fast-path: the hosting node signs its own clock
+                    // (rtt = 0, offset = 0 for a local answer).
+                    let host_unix_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64;
+                    let mut attestation = starbitrage::daemon::galaxy::SignedClockAttestation {
+                        system_id: request.system_id.clone(),
+                        host_peer_id: identity.peer_id.to_string(),
+                        host_node_pubkey: starbitrage::daemon::entropy::pubkey_from_identity(identity)
+                            .unwrap_or([0u8; 32]),
+                        nonce: request.nonce,
+                        host_unix_ms,
+                        signature: Vec::new(),
+                    };
+                    if let Ok(secret) = starbitrage::daemon::entropy::secret_from_identity(identity) {
+                        let _ = starbitrage::daemon::galaxy::sign_clock_attestation(&secret, &mut attestation);
+                    }
+                    let _ = swarm
+                        .behaviour_mut()
+                        .system_probe
+                        .send_response(channel, SystemProbeResponse::Online(attestation));
+                }
+                ProbeAction::RefuseZeroHop => {
+                    // TC-016-021 case 1: hop_limit == 0 for a non-self
+                    // target is NEVER forwarded (no multi-hop loops).
+                    let _ = swarm.behaviour_mut().system_probe.send_response(
+                        channel,
+                        SystemProbeResponse::Unreachable {
+                            reason: "zero hop budget for non-self target".to_string(),
+                        },
+                    );
+                }
+                ProbeAction::RefuseOversizedHopLimit => {
+                    // TC-016-021 case 2: hop_limit > 1 is rejected outright so
+                    // this relay NEVER emits an outbound forwarded request
+                    // with a live hop budget.
+                    let _ = swarm.behaviour_mut().system_probe.send_response(
+                        channel,
+                        SystemProbeResponse::Unreachable {
+                            reason: "hop_limit exceeds the bounded 1-hop budget".to_string(),
+                        },
+                    );
+                }
+                ProbeAction::ForwardWithZeroHops => {
+                    // Tier C relay leg: only when we can actually reach the
+                    // target (a standing connection or a known circuit addr).
+                    let target_parsed: Option<PeerId> = request.target_peer_id.parse().ok();
+                    let connected = target_parsed
+                        .as_ref()
+                        .map(|t| swarm.is_connected(t))
+                        .unwrap_or(false);
+                    let at_capacity = pending_probes.pending_forwards.len() >= MAX_CONCURRENT_FORWARDED_PROBES;
+                    if !connected || at_capacity {
+                        let _ = swarm.behaviour_mut().system_probe.send_response(
+                            channel,
+                            SystemProbeResponse::Unreachable {
+                                reason: if at_capacity {
+                                    "relay forward capacity reached".to_string()
+                                } else {
+                                    "relay not connected to target".to_string()
+                                },
+                            },
+                        );
+                        return;
+                    }
+                    let Some(target) = target_parsed else {
+                        let _ = swarm.behaviour_mut().system_probe.send_response(
+                            channel,
+                            SystemProbeResponse::Unreachable { reason: "unparseable target peer id".to_string() },
+                        );
+                        return;
+                    };
+                    // Forward with the hop budget CONSUMED (1 -> 0): the
+                    // target answers locally, and a further forward is
+                    // structurally impossible.
+                    let mut forwarded = request.clone();
+                    forwarded.hop_limit = 0;
+                    // libp2p-request-response 0.29 send_request returns the
+                    // OutboundRequestId directly (failures surface as
+                    // OutboundFailure events, answered below).
+                    let outbound_id = swarm
+                        .behaviour_mut()
+                        .system_probe
+                        .send_request(&target, forwarded);
+                    pending_probes
+                        .pending_forwards
+                        .insert(outbound_id, (requester, channel));
+                }
+            }
+        }
+        RREvent::Message {
+            message: RRMessage::Response { request_id, response },
+            ..
+        } => {
+            // Two consumers of outbound responses: (a) the relay leg answers
+            // the ORIGINAL requester's channel; (b) the initiator leg
+            // (Chunk 3 /api clock endpoint) verifies the attestation and
+            // computes the RTT-compensated offset.
+            if let Some((requester, channel)) = pending_probes.pending_forwards.remove(&request_id) {
+                let _ = swarm
+                    .behaviour_mut()
+                    .system_probe
+                    .send_response(channel, response);
+                let _ = requester;
+            } else if let Some((system_id, nonce, _t0, via_peer)) =
+                pending_probes.pending_initiated.remove(&request_id)
+            {
+                match response {
+                    SystemProbeResponse::Online(att) => {
+                        // Zero-trust relay (TC-016-020/021 case 5): verify
+                        // the nonce, the host key against the discovered row,
+                        // and the Ed25519 signature under the clock domain.
+                        let host_pubkey_ok = match db.lock() {
+                            Ok(conn) => {
+                                starbitrage::daemon::galaxy::load_discovered_system(
+                                    &conn, &system_id,
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|row| row.host_node_pubkey == att.host_node_pubkey)
+                                .unwrap_or(false)
+                            }
+                            Err(_) => false,
+                        };
+                        let nonce_ok = att.nonce == nonce;
+                        let sig_ok =
+                            starbitrage::daemon::galaxy::verify_clock_attestation(&att);
+                        if host_pubkey_ok && nonce_ok && sig_ok {
+                            // NOTE: precise t0/t3 bookkeeping is threaded from
+                            // the Chunk 3 initiator (the shared periodic
+                            // clock probe); on a verified attestation we
+                            // only mark the system online here.
+                            let _ = galaxy_events.send(
+                                starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOnline {
+                                    system_id: system_id.clone(),
+                                },
+                            );
+                        } else {
+                            // Forged attestation through a relay: hard error
+                            // against the forwarding peer (TC-016-021 case 5).
+                            tracing::warn!(peer = %via_peer, "forged clock attestation — hard error");
+                            suspicion_reporter.engine().record_hard_error(&via_peer);
+                        }
+                    }
+                    SystemProbeResponse::Unreachable { .. } => {
+                        // TC-016-022: an offline target routed through a
+                        // HEALTHY relay is normal — mark the system offline,
+                        // NEVER penalize the relay.
+                        let _ = galaxy_events.send(
+                            starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
+                                system_id,
+                            },
+                        );
+                    }
+                    SystemProbeResponse::RateLimited => {
+                        tracing::debug!("probe response rate-limited by target/relay");
+                    }
+                }
+            }
+        }
+        RREvent::ResponseSent { .. } => {}
+        RREvent::OutboundFailure {
+            peer,
+            request_id,
+            error,
+            ..
+        } => {
+            // TC-016-020/022: probe timeouts against an offline target are
+            // normal (#7).  Answer any pending relay leg with Unreachable and
+            // NEVER record a hard error against a forwarding/relay peer.
+            tracing::debug!(peer = %peer, err = ?error, "system probe outbound failure");
+            // The forwarded target never answered (offline / #7): tell the
+            // ORIGINAL requester the system is unreachable — the relay is
+            // never penalized (TC-016-022).
+            if let Some((requester, channel)) = pending_probes.pending_forwards.remove(&request_id) {
+                let _ = swarm.behaviour_mut().system_probe.send_response(
+                    channel,
+                    SystemProbeResponse::Unreachable {
+                        reason: "forwarded probe timed out".to_string(),
+                    },
+                );
+                let _ = requester;
+            }
+            let _ = peer_manager;
+        }
+        RREvent::InboundFailure { peer, error, .. } => {
+            tracing::debug!(peer = %peer, err = ?error, "system probe inbound failure");
+        }
+    }
+    let _ = peer;
+}
+
 fn handle_swarm_event(
     event: SwarmEvent<SbBehaviourEvent>,
     nat: &mut NatState,
@@ -5264,6 +6010,10 @@ fn handle_swarm_event(
     rotation_records: &[crypto::RotationRecord],
     identity: &NodeIdentity,
     bootstrap_fallback_state: &mut BootstrapFallbackState,
+    // #16 (SE Run #1692 Chunk 2):
+    galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
+    trusted_bootstrap_peer_ids: &[String],
+    pending_probes: &mut SystemProbeState,
 ) {
     use libp2p::{identify, kad};
 
@@ -6112,10 +6862,31 @@ fn handle_swarm_event(
                                 favored_peer_ids.contains(&peer),
                                 request.node_type.clone(),
                                 request.software_version.clone(),
+                                // #16: gate the galaxy suite on the
+                                // peer's advertised wire version.
+                                request.protocol_version.clone(),
                             );
                             if !promoted {
                                 let _ = swarm.disconnect_peer_id(peer);
                                 return;
+                            }
+
+                            // #16 (TC-016-016): a newly promoted >= 1.1.0 peer
+                            // immediately receives a paginated catalog sync —
+                            // NEVER a legacy 1.0.0 (v0.9.2) peer (AC9 gate).
+                            if peer_manager
+                                    .get(&peer)
+                                    .map(|i| i.supports_galaxy_v1_1())
+                                    .unwrap_or(false)
+                            {
+                                let _ = swarm.behaviour_mut().galaxy.send_request(
+                                    &peer,
+                                    starbitrage::daemon::galaxy::GalaxyRequest::SyncCatalog {
+                                        after_system_id: None,
+                                        limit: starbitrage::daemon::galaxy::MAX_GALAXY_PAGE_SYSTEMS
+                                            as u8,
+                                    },
+                                );
                             }
 
                             // #111: apply the settled verdict to the peer's
@@ -6255,10 +7026,30 @@ fn handle_swarm_event(
                                         favored_peer_ids.contains(&peer),
                                         their_payload.node_type.clone(),
                                         their_payload.software_version.clone(),
+                                        // #16: gate the galaxy suite on the
+                                        // listener's advertised wire version.
+                                        their_payload.protocol_version.clone(),
                                     );
                                     if !promoted {
                                         let _ = swarm.disconnect_peer_id(peer);
                                         return;
+                                    }
+
+                                    // #16 (TC-016-016): dialer leg — same
+                                    // >= 1.1.0 promotion catalog-sync gate.
+                                    if peer_manager
+                                        .get(&peer)
+                                        .map(|i| i.supports_galaxy_v1_1())
+                                        .unwrap_or(false)
+                                    {
+                                        let _ = swarm.behaviour_mut().galaxy.send_request(
+                                            &peer,
+                                            starbitrage::daemon::galaxy::GalaxyRequest::SyncCatalog {
+                                                after_system_id: None,
+                                                limit: starbitrage::daemon::galaxy::MAX_GALAXY_PAGE_SYSTEMS
+                                                    as u8,
+                                            },
+                                        );
                                     }
 
                                     // -----------------------------------------------
@@ -7386,6 +8177,35 @@ fn handle_swarm_event(
             // #102: libp2p-connection-limits never emits events (its ToSwarm
             // is Infallible); the arm exists only for match exhaustiveness —
             // denial happens inside the swarm before a connection forms.
+            // #16 (SE Run #1692 Chunk 2): galaxy catalog/ceremony gossip and
+            // the peer-routed signed clock/liveness probe.
+            SbBehaviourEvent::Galaxy(ev) => {
+                handle_galaxy_event(
+                    ev,
+                    peer_manager,
+                    rate_limiter,
+                    suspicion_reporter,
+                    db,
+                    identity,
+                    galaxy_events,
+                    trusted_bootstrap_peer_ids,
+                    swarm,
+                );
+            }
+            SbBehaviourEvent::SystemProbe(ev) => {
+                handle_system_probe_event(
+                    ev,
+                    None,
+                    peer_manager,
+                    rate_limiter,
+                    suspicion_reporter,
+                    db,
+                    identity,
+                    galaxy_events,
+                    pending_probes,
+                    swarm,
+                );
+            }
             SbBehaviourEvent::ConnectionLimits(_) => {}
         },
 
@@ -8192,6 +9012,10 @@ async fn handle_rpc_connection(
     node_type: &str,
     nat_status: &str,
     relay_reservations: usize,
+    // #16 (SE Run #1692 Chunk 2): node identity (signs the live ceremony
+    // announcement) and the galaxy broadcast outbox it is pushed onto.
+    identity: &NodeIdentity,
+    galaxy_outbox: &mut VecDeque<starbitrage::daemon::galaxy::GalaxySystemAnnouncement>,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -8287,7 +9111,7 @@ async fn handle_rpc_connection(
 
         "genesis.candidates" => rpc_genesis_candidates(&db),
 
-        "genesis.keep" => rpc_genesis_keep(&db, &params, node_type),
+        "genesis.keep" => rpc_genesis_keep(&db, &params, node_type, identity, galaxy_outbox),
 
         "genesis.discard" => rpc_genesis_discard(&db, &params),
 
@@ -8741,6 +9565,9 @@ fn rpc_genesis_keep(
     db: &Arc<Mutex<rusqlite::Connection>>,
     params: &serde_json::Value,
     node_type: &str,
+    // #16 (SE Run #1692 Chunk 2): sign + queue the live ceremony broadcast.
+    identity: &NodeIdentity,
+    galaxy_outbox: &mut VecDeque<starbitrage::daemon::galaxy::GalaxySystemAnnouncement>,
 ) -> RpcResult {
     use starbitrage::storage::{check_star_name_taken, discard_all_other_candidates};
 
@@ -8877,6 +9704,48 @@ fn rpc_genesis_keep(
             "Certificate strength below provisional (4+ signatures recommended for network participation)"
                 .to_string(),
         );
+    }
+
+    // #16 (SE Run #1692, TC-016-018): queue a LIVE ceremony announcement for
+    // the galaxy broadcast ticker — `is_live_ceremony: true`, freshly
+    // timestamped and re-signed by this (host == genesis) node.  The ticker
+    // broadcasts it to every connected >= 1.1.0 peer; receiving nodes
+    // verify, upsert (monotonic guard), emit their own GenesisCeremony UI
+    // event with resolved provider-star coordinates, and forward exactly
+    // one hop (replays terminate in the upsert guard).
+    {
+        // NOTE(db-lock): `conn` is ALREADY held for the whole fn — reuse it.
+        // Re-locking `db` here would deadlock the same thread on the Mutex.
+        let announcement = starbitrage::daemon::galaxy::local_committed_announcements(
+            &conn, identity,
+        )
+        .ok()
+        .and_then(|mut anns| {
+            anns.retain(|a| a.name == *star_name);
+            anns.into_iter().next()
+        });
+        if let Some(mut announcement) = announcement {
+            announcement.is_live_ceremony = true;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            announcement.announce_timestamp = now_unix;
+            if let Ok(secret) = starbitrage::daemon::entropy::secret_from_identity(identity) {
+                if starbitrage::daemon::galaxy::sign_galaxy_announcement(
+                    &secret,
+                    &mut announcement,
+                )
+                .is_ok()
+                {
+                    tracing::info!(
+                        system_id = %announcement.system_id,
+                        "Live genesis ceremony queued for galaxy broadcast"
+                    );
+                    galaxy_outbox.push_back(announcement);
+                }
+            }
+        }
     }
 
     Ok(result)
@@ -9223,6 +10092,24 @@ mod tests {
     }
     use std::collections::{HashMap, HashSet};
     use std::num::NonZeroU32;
+
+    /// #16: a throwaway node identity for RPC-handler test stubs.  The
+    /// async handler future borrows its arguments across awaits, so the
+    /// identity/outbox must outlive the `server_fut` binding — hence the
+    /// leaked Box (test-only).
+    fn test_rpc_identity() -> &'static starbitrage::daemon::identity::NodeIdentity {
+        Box::leak(Box::new(
+            starbitrage::daemon::identity::NodeIdentity::generate().expect("test identity"),
+        ))
+    }
+
+    /// #16: a throwaway galaxy outbox for RPC-handler test stubs (the
+    /// `genesis.keep` path pushes into it; nothing reads it back).
+    fn test_galaxy_outbox() -> &'static mut std::collections::VecDeque<
+        starbitrage::daemon::galaxy::GalaxySystemAnnouncement,
+    > {
+        Box::leak(Box::new(std::collections::VecDeque::new()))
+    }
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use starbitrage::crypto::{
@@ -9548,7 +10435,12 @@ mod tests {
         // No certificate stored — equivalent to 0 signatures (invalid strength).
 
         let params = serde_json::json!({ "id": system_id, "name": "Void Prime" });
-        let result = super::rpc_genesis_keep(&db, &params, "homestar")
+        let result = {
+            // #16: test stubs — throwaway identity + discarded outbox.
+            let identity = starbitrage::daemon::identity::NodeIdentity::generate().expect("test identity");
+            let mut outbox = std::collections::VecDeque::new();
+            super::rpc_genesis_keep(&db, &params, "homestar", &identity, &mut outbox)
+        }
             .expect("rpc_genesis_keep must succeed");
 
         assert!(
@@ -9612,7 +10504,12 @@ mod tests {
         }
 
         let params = serde_json::json!({ "id": system_id, "name": "Weak Prime" });
-        let result = super::rpc_genesis_keep(&db, &params, "homestar")
+        let result = {
+            // #16: test stubs — throwaway identity + discarded outbox.
+            let identity = starbitrage::daemon::identity::NodeIdentity::generate().expect("test identity");
+            let mut outbox = std::collections::VecDeque::new();
+            super::rpc_genesis_keep(&db, &params, "homestar", &identity, &mut outbox)
+        }
             .expect("rpc_genesis_keep must succeed");
 
         assert!(
@@ -9672,7 +10569,12 @@ mod tests {
         }
 
         let params = serde_json::json!({ "id": system_id, "name": "Prov Prime" });
-        let result = super::rpc_genesis_keep(&db, &params, "homestar")
+        let result = {
+            // #16: test stubs — throwaway identity + discarded outbox.
+            let identity = starbitrage::daemon::identity::NodeIdentity::generate().expect("test identity");
+            let mut outbox = std::collections::VecDeque::new();
+            super::rpc_genesis_keep(&db, &params, "homestar", &identity, &mut outbox)
+        }
             .expect("rpc_genesis_keep must succeed");
 
         assert!(
@@ -9984,6 +10886,10 @@ mod tests {
             "homestar",
             "unknown", // nat_status
             0,         // relay_reservations
+            // #16: test stubs — throwaway identity + discarded outbox.
+            // Bound to locals: the async future borrows them across awaits.
+            test_rpc_identity(),
+            test_galaxy_outbox(),
         );
         let client_fut = async {
             client.write_all(&payload).await.expect("send bad request");
@@ -10127,6 +11033,12 @@ mod tests {
             &rotation_records,
             &identity,
             &mut bootstrap_fallback_state,
+            // #16 (SE Run #1692 Chunk 2): pre-#16 test fixture stubs — a
+            // throwaway event bus, empty trusted-bootstrap set, and a fresh
+            // probe-state map.
+            &starbitrage::daemon::galaxy::galaxy_event_bus(),
+            &[],
+            &mut super::SystemProbeState::default(),
         );
 
         // #102: staging takes zero PeerManager slots by design.
@@ -10152,6 +11064,8 @@ mod tests {
             true,
             "homestar".to_string(),
             "0.8.0".to_string(),
+            // #16: legacy v0.9.2 wire version in this pre-#16 fixture.
+            "1.0.0".to_string(),
         );
         assert!(admitted, "promotion must succeed while capacity remains");
 
@@ -10317,6 +11231,12 @@ mod tests {
             rotation_records,
             identity,
             bootstrap_fallback_state,
+            // #16 (SE Run #1692 Chunk 2): pre-#16 test fixture stubs — a
+            // throwaway event bus, empty trusted-bootstrap set, and a fresh
+            // probe-state map.
+            &starbitrage::daemon::galaxy::galaxy_event_bus(),
+            &[],
+            &mut super::SystemProbeState::default(),
         );
 
         // #102: the handshake-completion promotion (the event loop calls this
@@ -10337,6 +11257,8 @@ mod tests {
             favored_peer_ids.contains(&peer_id),
             "homestar".to_string(),
             "0.8.0".to_string(),
+            // #16: legacy v0.9.2 wire version in this pre-#16 fixture.
+            "1.0.0".to_string(),
         );
 
         peer_manager.get(&peer_id).is_some()
@@ -12976,6 +13898,10 @@ peer_store_file = "peers.json"
                 &self.rotation_records,
                 &self.identity,
                 &mut self.bootstrap_fallback_state,
+                        // #16: pre-#16 test fixture stubs.
+                        &starbitrage::daemon::galaxy::galaxy_event_bus(),
+                        &[],
+                        &mut super::SystemProbeState::default(),
             );
         }
 
@@ -13683,6 +14609,8 @@ peer_store_file = "peers.json"
             false,
             "homestar".to_string(),
             "0.8.0".to_string(),
+            // #16: legacy v0.9.2 wire version in this pre-#16 fixture.
+            "1.0.0".to_string(),
         );
         assert!(promoted, "case (a): the peer is promoted");
         let addrs = &env.peer_manager.get(&peer).unwrap().addrs;
@@ -13720,6 +14648,8 @@ peer_store_file = "peers.json"
             false,
             "homestar".to_string(),
             "0.8.0".to_string(),
+            // #16: legacy v0.9.2 wire version in this pre-#16 fixture.
+            "1.0.0".to_string(),
         );
         assert!(promoted, "case (b): the peer is promoted");
         let addrs = &env.peer_manager.get(&peer).unwrap().addrs;
@@ -14205,6 +15135,10 @@ peer_store_file = "peers.json"
             "homestar",
             "Private",             // nat_status
             2,                     // relay_reservations
+            // #16: test stubs — throwaway identity + discarded outbox.
+            // Bound to locals: the async future borrows them across awaits.
+            test_rpc_identity(),
+            test_galaxy_outbox(),
         );
         let client_fut = async {
             client.write_all(&payload).await.expect("send request");
@@ -14408,6 +15342,8 @@ peer_store_file = "peers.json"
             false,
             "homestar".to_string(),
             "0.8.0".to_string(),
+            // #16: legacy v0.9.2 wire version in this pre-#16 fixture.
+            "1.0.0".to_string(),
         );
         assert!(!promoted, "the 5th ordinary peer is rejected at the gate");
         assert!(
@@ -14435,6 +15371,8 @@ peer_store_file = "peers.json"
             true,
             "homestar".to_string(),
             "0.8.0".to_string(),
+            // #16: legacy v0.9.2 wire version in this pre-#16 fixture.
+            "1.0.0".to_string(),
         );
         assert!(promoted, "the configured favorite is admitted");
         assert_eq!(
@@ -19579,6 +20517,12 @@ peer_store_file = "peers.json"
             &rotation_records,
             &identity,
             &mut bootstrap_fallback_state,
+            // #16 (SE Run #1692 Chunk 2): pre-#16 test fixture stubs — a
+            // throwaway event bus, empty trusted-bootstrap set, and a fresh
+            // probe-state map.
+            &starbitrage::daemon::galaxy::galaxy_event_bus(),
+            &[],
+            &mut super::SystemProbeState::default(),
         );
 
         // The connection must be classified Relayed (reaper-eligible, never
@@ -21646,6 +22590,8 @@ peer_store_file = "peers.json"
             false,
             "homestar".to_string(),
             "0.9.0".to_string(),
+            // #16: legacy v0.9.2 wire version in this pre-#16 fixture.
+            "1.0.0".to_string(),
         )
     }
 

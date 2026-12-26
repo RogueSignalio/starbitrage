@@ -21,6 +21,7 @@ use std::time::Duration;
 use super::addr_filter::{is_gossipable, is_relayed_addr};
 use super::config::{KadMode, NetworkConfig};
 use super::entropy::{entropy_behaviour, EntropyCodec};
+use super::galaxy::{galaxy_behaviour, system_probe_behaviour, GalaxyCodec, SystemProbeCodec};
 use super::handshake::{
     announce_behaviour, handshake_behaviour, reachability_behaviour, AnnounceCodec, HandshakeCodec,
     ReachabilityCodec,
@@ -111,6 +112,8 @@ mod behaviour {
         pub handshake: request_response::Behaviour<HandshakeCodec>,
         pub announce: request_response::Behaviour<AnnounceCodec>,
         pub entropy: request_response::Behaviour<EntropyCodec>,
+        pub galaxy: request_response::Behaviour<GalaxyCodec>,
+        pub system_probe: request_response::Behaviour<SystemProbeCodec>,
         pub ping: ping::Behaviour,
         pub keepalive: PersistentKeepAlive,
         pub app_keepalive: request_response::Behaviour<AppKeepAliveCodec>,
@@ -220,6 +223,12 @@ pub fn build_swarm(
             let hs = handshake_behaviour();
             let ann = announce_behaviour();
             let ent = entropy_behaviour();
+            // #16 (SE Run #1692): galaxy catalog sync + ceremony gossip, and
+            // the peer-routed signed clock/liveness probe.  Both behaviours
+            // live INSIDE the existing `mod behaviour` wrap — no new
+            // `#[allow(unreachable_code)]` attributes (TC-107-003 counts).
+            let gal = galaxy_behaviour();
+            let sys_probe = system_probe_behaviour();
             let ping = ping::Behaviour::new(ping::Config::new());
             let keepalive = PersistentKeepAlive::new(persistent_peer_ids);
             let app_keepalive = app_keepalive_behaviour();
@@ -256,6 +265,8 @@ pub fn build_swarm(
                 handshake: hs,
                 announce: ann,
                 entropy: ent,
+                galaxy: gal,
+                system_probe: sys_probe,
                 ping,
                 keepalive,
                 app_keepalive,

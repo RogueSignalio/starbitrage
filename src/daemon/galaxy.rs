@@ -710,6 +710,872 @@ pub fn upsert_discovered_system(
 // Tests — SE Run #1692, Chunk 1 (TC-016-010 .. TC-016-013, TC-016-015)
 // =============================================================================
 
+// =============================================================================
+// `/starbitrage/galaxy` wire protocol (Step 2 §4.2, AC4/AC5)
+// =============================================================================
+
+use std::time::Duration;
+
+use crate::daemon::protocol::{GALAXY_PROTOCOL_ID, MAX_FRAME_SIZE, SYSTEM_PROBE_PROTOCOL_ID};
+
+/// Maximum committed systems per `CatalogPage` response frame.
+///
+/// WHY 12: a worst-case `GalaxySystemAnnouncement` (10 provider signatures)
+/// serializes to ~2.8-3.8 KiB JSON, so 12 systems stay ~45 KiB — strictly
+/// under the 64 KiB [`MAX_FRAME_SIZE`] even at worst case (TC-016-017).
+pub const MAX_GALAXY_PAGE_SYSTEMS: usize = 12;
+
+/// Request timeout for the galaxy catalog protocol (Step 2 §4.2).
+pub const GALAXY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Inner timeout for forwarded system-clock probes (Step 2 §4.3 Tier C).
+pub const SYSTEM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Signature domain for `SignedClockAttestation` (Step 2 §4.3).
+pub const SYSTEM_CLOCK_DOMAIN: &str = "starbitrage/system_clock";
+
+/// RTT above which a clock-offset sample is discarded (the liveness answer
+/// itself is still trusted) — Step 2 §4.3 / TC-016-019.
+pub const CLOCK_SAMPLE_MAX_RTT_MS: i64 = 10_000;
+
+/// Maximum simultaneously in-flight forwarded probes a relay tracks
+/// (Step 2 §4.3 Tier C / TC-016-021 case 6).
+pub const MAX_CONCURRENT_FORWARDED_PROBES: usize = 8;
+
+/// A catalog sync or live ceremony push request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum GalaxyRequest {
+    /// Paginated catalog pull after handshake promotion with a `>= 1.1.0`
+    /// peer.  `limit` is clamped server-side to `1..=MAX_GALAXY_PAGE_SYSTEMS`.
+    SyncCatalog {
+        /// Exclusive pagination cursor (`None` starts from the beginning).
+        after_system_id: Option<String>,
+        /// Requested page size (clamped to 1..=12).
+        limit: u8,
+    },
+    /// Push announcement (live `genesis.keep` commit or 1-hop gossip of a
+    /// newly learned system).
+    AnnounceSystem(GalaxySystemAnnouncement),
+}
+
+/// A galaxy protocol response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum GalaxyResponse {
+    /// One page of the committed-system catalog, ordered `system_id` ASC.
+    CatalogPage{
+        /// Announcements in this page (verified, committed systems only).
+        systems: Vec<GalaxySystemAnnouncement>,
+        /// Whether more pages follow.
+        has_more: bool,
+        /// Cursor for the next page (present iff `has_more`).
+        next_after_system_id: Option<String>,
+    },
+    /// Explicit acknowledgment — used for `AnnounceSystem` pushes and,
+    /// with `ok: false` + `rate_limited: true`, for rate-limited inbound
+    /// requests.  The `ResponseChannel` is ALWAYS answered, never dropped
+    /// (issue #93/#122 pattern, TC-016-022).
+    Ack{
+        ok: bool,
+        rate_limited: bool,
+    },
+}
+
+/// A peer-routed clock & liveness probe request (Step 2 §4.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemClockProbeRequest {
+    /// Target 32-char hex `system_id`.
+    pub system_id: String,
+    /// Expected hosting `PeerId` (from `discovered_systems`).
+    pub target_peer_id: String,
+    /// Random 64-bit correlation nonce.
+    pub nonce: u64,
+    /// 1 on the initiator's outbound forward; decremented to 0 by the
+    /// relay; `0` for a non-self target is never forwarded (TC-016-021).
+    pub hop_limit: u8,
+}
+
+/// A hosting node's signed clock attestation (Step 2 §4.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SignedClockAttestation {
+    pub system_id: String,
+    pub host_peer_id: String,
+    pub host_node_pubkey: [u8; 32],
+    pub nonce: u64,
+    /// Authoritative UTC Unix milliseconds on the hosting node.
+    pub host_unix_ms: i64,
+    /// 64-byte Ed25519 signature by `host_node_pubkey` under
+    /// [`SYSTEM_CLOCK_DOMAIN`] over [`clock_attestation_payload`].
+    pub signature: Vec<u8>,
+}
+
+/// A system probe response (Step 2 §4.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum SystemProbeResponse {
+    Online(SignedClockAttestation),
+    Unreachable { reason: String },
+    /// Explicit rate-limit answer — the `ResponseChannel` is ALWAYS
+    /// answered, never dropped (TC-016-022).
+    RateLimited,
+}
+
+// ---------------------------------------------------------------------------
+// Clock attestation signing / verification
+// ---------------------------------------------------------------------------
+
+/// Canonical signed payload of a [`SignedClockAttestation`]:
+/// length-prefixed `system_id || host_peer_id`, then the fixed-width
+/// `host_node_pubkey || nonce (u64 BE) || host_unix_ms (i64 BE)`.
+///
+/// * Side effects: none (pure).
+pub fn clock_attestation_payload(att: &SignedClockAttestation) -> Vec<u8> {
+    let mut buf = Vec::new();
+    extend_len_prefixed(&mut buf, att.system_id.as_bytes());
+    extend_len_prefixed(&mut buf, att.host_peer_id.as_bytes());
+    buf.extend_from_slice(&att.host_node_pubkey);
+    buf.extend_from_slice(&att.nonce.to_be_bytes());
+    buf.extend_from_slice(&att.host_unix_ms.to_be_bytes());
+    buf
+}
+
+/// Sign `attestation` in place with the host node's Ed25519 secret key
+/// under [`SYSTEM_CLOCK_DOMAIN`].
+///
+/// * Side effects: overwrites `attestation.signature`.
+pub fn sign_clock_attestation(
+    host_secret: &[u8; 32],
+    attestation: &mut SignedClockAttestation,
+) -> AnyhowResult<()> {
+    let payload = clock_attestation_payload(attestation);
+    attestation.signature = crypto::sign(host_secret, SYSTEM_CLOCK_DOMAIN, &payload).to_vec();
+    Ok(())
+}
+
+/// Verify a [`SignedClockAttestation`] signature under
+/// [`SYSTEM_CLOCK_DOMAIN`].
+///
+/// * Side effects: none (pure).
+pub fn verify_clock_attestation(attestation: &SignedClockAttestation) -> bool {
+    let payload = clock_attestation_payload(attestation);
+    crypto::verify(
+        &attestation.host_node_pubkey,
+        SYSTEM_CLOCK_DOMAIN,
+        &payload,
+        &attestation.signature,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// NTP-style RTT clock offset (Step 2 §4.3.6 / TC-016-019)
+// ---------------------------------------------------------------------------
+
+/// One RTT-compensated clock offset sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClockSample {
+    /// Round-trip time `max(0, t3 - t0)` in milliseconds.
+    pub rtt_ms: i64,
+    /// `host_unix_ms - (t0 + rtt_ms / 2)` in milliseconds.
+    pub clock_offset_ms: i64,
+    /// Whether the offset SAMPLE is usable: `false` when `rtt_ms` exceeded
+    /// [`CLOCK_SAMPLE_MAX_RTT_MS`] (the liveness answer is still valid —
+    /// only the noisy offset reading is discarded).
+    pub offset_sample_valid: bool,
+}
+
+/// Compute the NTP-style RTT-compensated clock offset sample.
+///
+/// * Inputs: `t0_ms` — initiator send time; `t3_ms` — verified-response
+///   receipt time; `host_unix_ms` — the attestation's authoritative host
+///   clock.  All Unix milliseconds.
+/// * Output: [`ClockSample`] with
+///   `rtt = max(0, t3 - t0)` and
+///   `offset = host_unix_ms - (t0 + rtt/2)`.
+/// * Side effects: none (pure).
+pub fn compute_clock_sample(t0_ms: i64, t3_ms: i64, host_unix_ms: i64) -> ClockSample {
+    let rtt_ms = (t3_ms - t0_ms).max(0);
+    let midpoint = t0_ms + rtt_ms / 2;
+    ClockSample {
+        rtt_ms,
+        clock_offset_ms: host_unix_ms - midpoint,
+        offset_sample_valid: rtt_ms <= CLOCK_SAMPLE_MAX_RTT_MS,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded 1-hop forwarding decisions (Step 2 §4.3.4-5 / TC-016-021)
+// ---------------------------------------------------------------------------
+
+/// What a node does with an inbound [`SystemClockProbeRequest`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeAction {
+    /// `target_peer_id` is the local daemon — answer locally in 0 ms.
+    AnswerLocally,
+    /// Relay case: forward to the target with `hop_limit` decremented to 0.
+    ForwardWithZeroHops,
+    /// `hop_limit == 0` for a non-self target — refuse, never forward
+    /// (strictly prevents multi-hop loops or amplification).
+    RefuseZeroHop,
+    /// `hop_limit > 1` — reject outright so the relay NEVER emits an
+    /// outbound forwarded request with a live hop budget (TC-016-021 case 2).
+    RefuseOversizedHopLimit,
+}
+
+/// Classify an inbound probe request.
+///
+/// * Inputs: `is_self` — whether `target_peer_id` is the local `PeerId`;
+///   `hop_limit` — the request's hop budget.
+/// * Output: the [`ProbeAction`] — note the relay only ever forwards with
+///   `hop_limit == 0`, so no forwarded request can itself be forwarded again.
+/// * Side effects: none (pure).
+pub fn probe_action(is_self: bool, hop_limit: u8) -> ProbeAction {
+    if is_self {
+        ProbeAction::AnswerLocally
+    } else if hop_limit == 0 {
+        ProbeAction::RefuseZeroHop
+    } else if hop_limit == 1 {
+        ProbeAction::ForwardWithZeroHops
+    } else {
+        ProbeAction::RefuseOversizedHopLimit
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Catalog pagination (Step 2 §4.2 / TC-016-017)
+// ---------------------------------------------------------------------------
+
+/// Order announcements by `system_id` ascending (the catalog's canonical
+/// page order — pagination cursors rely on it).
+fn announcements_by_id(systems: &mut Vec<GalaxySystemAnnouncement>) {
+    systems.sort_by(|a, b| a.system_id.cmp(&b.system_id));
+}
+
+/// Build one `CatalogPage` from the full in-memory catalog.
+///
+/// * Inputs: `announcements` — ALL locally-known verified committed
+///   announcements (already upserted; `candidate`/`discarded` systems are
+///   absent by construction — they are never announced or stored);
+///   `after_system_id` — exclusive cursor; `limit` — requested page size.
+/// * Output: a [`GalaxyResponse::CatalogPage`] with `limit` clamped to
+///   `1..=MAX_GALAXY_PAGE_SYSTEMS`, entries strictly ordered
+///   `system_id ASC`, and a correct `has_more`/`next_after_system_id` pair.
+/// * Side effects: none (pure; does not touch the caller's vector beyond a
+///   borrowed sort).
+pub fn paginate_catalog(
+    announcements: &mut Vec<GalaxySystemAnnouncement>,
+    after_system_id: Option<&str>,
+    limit: u8,
+) -> GalaxyResponse {
+    announcements_by_id(announcements);
+    // Clamp: 0 would mean "empty page" and > 12 could exceed MAX_FRAME_SIZE.
+    let page_size = (limit.max(1) as usize).min(MAX_GALAXY_PAGE_SYSTEMS);
+    let starting = match after_system_id {
+        Some(cursor) => announcements
+            .iter()
+            .position(|a| a.system_id.as_str() > cursor)
+            .unwrap_or(announcements.len()),
+        None => 0,
+    };
+    let end = (starting + page_size).min(announcements.len());
+    let has_more = end < announcements.len();
+    let page: Vec<GalaxySystemAnnouncement> =
+        announcements[starting..end].iter().cloned().collect();
+    let next_after_system_id = if has_more {
+        page.last().map(|a| a.system_id.clone())
+    } else {
+        None
+    };
+    GalaxyResponse::CatalogPage {
+        systems: page,
+        has_more,
+        next_after_system_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-process UI event bus (ready for Chunk 3's WebSocket server)
+// ---------------------------------------------------------------------------
+
+/// A live galaxy event streamed to local WebSocket clients (AC5/AC8).
+///
+/// STRICTLY in-universe: carries system names and 3D coordinates only —
+/// zero PeerIds, multiaddrs, relays, or reputation plumbing (TC-016-034).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderSystemPosition {
+    pub system_id: String,
+    pub name: String,
+    /// Reconstructed `(x, y, z)` galactic coordinates (light-years).
+    pub position: [f64; 3],
+}
+
+/// One in-universe galaxy event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum GalaxyUiEvent {
+    /// A genesis ceremony completed: luminous beams animate from each
+    /// verified provider star's coordinates to the newborn star.
+    GenesisCeremony {
+        system_id: String,
+        name: String,
+        /// Newborn star `(x, y, z)` (light-years).
+        newborn_position: [f64; 3],
+        /// Resolved provider star systems (`provider_pubkeys` ->
+        /// `discovered_systems.host_node_pubkey`).
+        provider_systems: Vec<ProviderSystemPosition>,
+    },
+    /// A watched system's host answered a liveness probe.
+    SystemOnline { system_id: String },
+    /// A watched system's host went offline (`#7` / AC7).
+    SystemOffline { system_id: String },
+    /// A watched system's RTT-compensated clock offset updated.
+    ClockSync {
+        system_id: String,
+        clock_offset_ms: i64,
+        offset_sample_valid: bool,
+    },
+}
+
+/// Broadcast channel carrying [`GalaxyUiEvent`]s to local WebSocket clients.
+pub type GalaxyEventBus = tokio::sync::broadcast::Sender<GalaxyUiEvent>;
+
+/// Build a fresh event bus.  The capacity bounds the per-client lag before
+/// old events are dropped (slow consumers resync on the next event).
+pub fn galaxy_event_bus() -> GalaxyEventBus {
+    tokio::sync::broadcast::channel(256).0
+}
+
+// ---------------------------------------------------------------------------
+// Framed JSON codecs (4-byte BE length prefix, MAX_FRAME_SIZE cap)
+// ---------------------------------------------------------------------------
+
+/// Shared framed-JSON reader for the galaxy/system codecs.
+///
+/// Duplicated from `entropy.rs` (whose helpers are module-private) to
+/// avoid coupling the two protocols' I/O paths.
+async fn read_framed_json<T, D>(io: &mut T) -> std::io::Result<D>
+where
+    T: futures::AsyncRead + Unpin + Send,
+    D: for<'de> serde::Deserialize<'de>,
+{
+    use futures::AsyncReadExt;
+    let mut len_bytes = [0u8; 4];
+    io.read_exact(&mut len_bytes).await?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    if len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "zero-length payload is invalid",
+        ));
+    }
+    if len > MAX_FRAME_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("galaxy frame size {len} exceeds maximum {MAX_FRAME_SIZE} (DoS protection)"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    io.read_exact(&mut buf).await?;
+    serde_json::from_slice(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("JSON parse: {e}")))
+}
+
+/// Shared framed-JSON writer for the galaxy/system codecs.
+async fn write_framed_json<T, S>(io: &mut T, value: &S) -> std::io::Result<()>
+where
+    T: futures::AsyncWrite + Unpin + Send,
+    S: serde::Serialize,
+{
+    use futures::AsyncWriteExt;
+    let json = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("JSON serialize: {e}")))?;
+    if json.len() > MAX_FRAME_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("galaxy message ({} bytes) exceeds MAX_FRAME_SIZE", json.len()),
+        ));
+    }
+    io.write_all(&(json.len() as u32).to_be_bytes()).await?;
+    io.write_all(&json).await?;
+    Ok(())
+}
+
+/// `request_response::Codec` for `/starbitrage/galaxy`.
+#[derive(Debug, Clone, Default)]
+pub struct GalaxyCodec;
+
+#[async_trait::async_trait]
+impl libp2p::request_response::Codec for GalaxyCodec {
+    type Protocol = libp2p::StreamProtocol;
+    type Request = GalaxyRequest;
+    type Response = GalaxyResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> std::io::Result<Self::Request>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        read_framed_json(io).await
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> std::io::Result<Self::Response>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        read_framed_json(io).await
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        req: Self::Request,
+    ) -> std::io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        write_framed_json(io, &req).await
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        res: Self::Response,
+    ) -> std::io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        write_framed_json(io, &res).await
+    }
+}
+
+/// `request_response::Codec` for `/starbitrage/system`.
+#[derive(Debug, Clone, Default)]
+pub struct SystemProbeCodec;
+
+#[async_trait::async_trait]
+impl libp2p::request_response::Codec for SystemProbeCodec {
+    type Protocol = libp2p::StreamProtocol;
+    type Request = SystemClockProbeRequest;
+    type Response = SystemProbeResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> std::io::Result<Self::Request>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        read_framed_json(io).await
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> std::io::Result<Self::Response>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        read_framed_json(io).await
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        req: Self::Request,
+    ) -> std::io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        write_framed_json(io, &req).await
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        res: Self::Response,
+    ) -> std::io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        write_framed_json(io, &res).await
+    }
+}
+
+/// Build the `/starbitrage/galaxy` request-response behaviour.
+///
+/// * Side effects: none (pure constructor).  15-second request timeout per
+///   Step 2 §4.2.
+pub fn galaxy_behaviour() -> libp2p::request_response::Behaviour<GalaxyCodec> {
+    libp2p::request_response::Behaviour::new(
+        [(
+            libp2p::StreamProtocol::new(GALAXY_PROTOCOL_ID),
+            libp2p::request_response::ProtocolSupport::Full,
+        )],
+        libp2p::request_response::Config::default().with_request_timeout(GALAXY_REQUEST_TIMEOUT),
+    )
+}
+
+/// Build the `/starbitrage/system` request-response behaviour.
+///
+/// * Side effects: none (pure constructor).  5-second request timeout for
+///   the direct leg; forwarded legs run under the same inner budget
+///   (Step 2 §4.3).
+pub fn system_probe_behaviour() -> libp2p::request_response::Behaviour<SystemProbeCodec> {
+    libp2p::request_response::Behaviour::new(
+        [(
+            libp2p::StreamProtocol::new(SYSTEM_PROBE_PROTOCOL_ID),
+            libp2p::request_response::ProtocolSupport::Full,
+        )],
+        libp2p::request_response::Config::default().with_request_timeout(SYSTEM_PROBE_TIMEOUT),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Local committed-system sync + catalog reconstruction
+// ---------------------------------------------------------------------------
+
+/// Load all locally-committed `systems` rows (`homestar`, `fallow`,
+/// `galactic_seed`) as fully signed self-announcements ready for
+/// `discovered_systems` upsert and catalog sync (sbd startup).
+///
+/// * Inputs: `conn` — the node's SQLite database; `identity` — the node's
+///   Ed25519 identity (the announcements' host, and the genesis key).
+/// * Output: one announcement per committed system row.
+/// * Errors: malformed rows (genome/pubkey lengths) or a missing
+///   certificate for a `homestar`/`fallow` row.
+/// * Side effects: none (reads only).
+pub fn local_committed_announcements(
+    conn: &Connection,
+    identity: &crate::daemon::identity::NodeIdentity,
+) -> AnyhowResult<Vec<GalaxySystemAnnouncement>> {
+    let host_pubkey = crate::daemon::entropy::pubkey_from_identity(identity)?;
+    let host_secret = crate::daemon::entropy::secret_from_identity(identity)?;
+    let host_peer_id = peer_id_from_ed25519_pubkey(&host_pubkey)
+        .ok_or_else(|| anyhow::anyhow!("host identity is not a valid Ed25519 key"))?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let mut stmt = conn.prepare(
+        "SELECT name, star_genome, entropy_pool, node_pubkey, nonce, status,
+                homeworld_name, homeworld_orbital_index, species_name
+         FROM systems WHERE status IN ('homestar', 'fallow', 'galactic_seed')",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            row.get::<_, Vec<u8>>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (name, star_genome, entropy_pool, node_pubkey, nonce, status, homeworld_name, homeworld_orbital_index, species_name) =
+            row.map_err(|e| anyhow::Error::new(e).context("reading committed system row"))?;
+        if star_genome.len() != star::STAR_GENOME_SIZE || node_pubkey.len() != 32 {
+            // Skip malformed rows loudly — never announce a broken system.
+            tracing::warn!(system = %name, "committed system row has malformed genome/pubkey — skipping sync");
+            continue;
+        }
+        let genesis_pubkey: [u8; 32] = node_pubkey.as_slice().try_into().expect("len checked");
+        let proof = match status.as_str() {
+            // A cert-less seed system proves itself by its SHAKE256 preimage
+            // (its own entropy pool + key + nonce ARE the preimage).
+            "galactic_seed" => SystemLegitimacyProof::BootstrapSeed {
+                entropy_pool,
+                seed_pubkey: genesis_pubkey,
+                nonce,
+            },
+            // homestar/fallow carry a genesis certificate; fall back to the
+            // solo-announcement shape only when the certificate row is
+            // genuinely absent is NOT allowed (0-provider announcements are
+            // rejected by our own verifier) — so skip certificate-less rows.
+            _ => match load_certificate_for_system(conn, &name)? {
+                Some(cert) => SystemLegitimacyProof::Certificate(cert),
+                None => {
+                    tracing::warn!(system = %name, status = %status, "committed system lacks a genesis certificate — skipping galaxy sync");
+                    continue;
+                }
+            },
+        };
+        let mut announcement = GalaxySystemAnnouncement {
+            system_id: derive_system_id(&star_genome, &genesis_pubkey),
+            name,
+            status,
+            host_peer_id: host_peer_id.clone(),
+            host_node_pubkey: host_pubkey,
+            genesis_pubkey,
+            star_genome,
+            homeworld_name,
+            homeworld_orbital_index: homeworld_orbital_index.map(|v| v as u8),
+            species_name,
+            // The local node is the genesis node, so the commit time IS the
+            // announcement time on the first sync.
+            created_at: now_unix,
+            announce_timestamp: now_unix,
+            is_live_ceremony: false,
+            proof,
+            host_signature: Vec::new(),
+        };
+        sign_galaxy_announcement(&host_secret, &mut announcement)?;
+        out.push(announcement);
+    }
+    Ok(out)
+}
+
+/// Load the genesis certificate of the (first) system row named `name`
+/// back into a [`GenesisCertificate`] (reversing
+/// `storage::load_genesis_certificate`'s hex projections).
+///
+/// * Errors: storage failures.  `Ok(None)` when no certificate row exists.
+fn load_certificate_for_system(
+    conn: &Connection,
+    system_name: &str,
+) -> AnyhowResult<Option<GenesisCertificate>> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT c.id FROM genesis_certificates c
+             JOIN systems s ON s.id = c.system_id
+             WHERE s.name = ?1 LIMIT 1",
+            [system_name],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+        .map_err(|e| anyhow::Error::new(e).context("locating genesis certificate"))?;
+    let Some(cert_id) = found else {
+        return Ok(None);
+    };
+
+    let (genome, nonce, node_pubkey, node_signature, cert_strength, created_at): (
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        String,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT genome, nonce, node_pubkey, node_signature, cert_strength, created_at
+             FROM genesis_certificates WHERE id = ?1",
+            [cert_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .map_err(|e| anyhow::Error::new(e).context("loading genesis certificate"))?;
+
+    let mut stmt = conn.prepare(
+        "SELECT provider_pubkey, provider_index, genome_hash, verification_signature, verified_at
+         FROM genesis_providers WHERE certificate_id = ?1 ORDER BY provider_index",
+    )?;
+    let provider_rows: Vec<(Vec<u8>, i64, Vec<u8>, Option<Vec<u8>>, Option<i64>)> = stmt
+        .query_map([cert_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let verification_signatures: Vec<crate::daemon::entropy::VerificationSignatureData> =
+        provider_rows
+            .iter()
+            .filter_map(|(pk, idx, gh, sig, ts)| {
+                sig.as_ref().map(|s| crate::daemon::entropy::VerificationSignatureData {
+                    genome_hash: gh.clone(),
+                    node_pubkey: node_pubkey.clone(),
+                    provider_pubkey: pk.clone(),
+                    provider_index: *idx as u32,
+                    timestamp: (*ts).unwrap_or(0) as u64,
+                    signature: s.clone(),
+                })
+            })
+            .collect();
+    let _ = ts_placeholder(&created_at);
+    let provider_pubkeys: Vec<Vec<u8>> =
+        provider_rows.iter().map(|(pk, _, _, _, _)| pk.clone()).collect();
+    let strength_label = match cert_strength.as_str() {
+        "invalid" => entropy::CertStrength::Invalid,
+        "weak" => entropy::CertStrength::Weak,
+        "provisional" => entropy::CertStrength::Provisional,
+        "verified" => entropy::CertStrength::Verified,
+        _ => entropy::CertStrength::FullyVerified,
+    };
+    Ok(Some(GenesisCertificate {
+        genome,
+        nonce,
+        node_pubkey,
+        provider_pubkeys,
+        verification_signatures,
+        node_signature: node_signature.unwrap_or_default(),
+        strength: strength_label,
+    }))
+}
+
+/// Keep `created_at` referenced (loaded for future wire use; the
+/// announcement's own `created_at` carries it).
+fn ts_placeholder(created_at: &i64) -> i64 {
+    *created_at
+}
+
+/// Rebuild catalog announcements from the `discovered_systems` rows.
+///
+/// * Purpose: server side of `SyncCatalog` — every stored row becomes a
+///   re-announcable [`GalaxySystemAnnouncement`].  The v7 schema does not
+///   carry the original genesis commit time, so the row's
+///   `first_discovered_at` proxies it (disclosed in the SE #1692 report);
+///   `created_at` is informational only and never covered by any signature
+///   that would reject the proxy.
+/// * Side effects: none (reads only).
+pub fn catalog_announcements(conn: &Connection) -> AnyhowResult<Vec<GalaxySystemAnnouncement>> {
+    let mut stmt = conn.prepare(
+        "SELECT system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey,
+                star_genome, homeworld_name, homeworld_orbital_index, species_name,
+                cert_strength, certificate_json, announce_timestamp, announce_signature,
+                first_discovered_at
+         FROM discovered_systems ORDER BY system_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Vec<u8>>(4)?,
+            row.get::<_, Vec<u8>>(5)?,
+            row.get::<_, Vec<u8>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<i64>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, String>(11)?,
+            row.get::<_, i64>(12)?,
+            row.get::<_, Vec<u8>>(13)?,
+            row.get::<_, i64>(14)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome, homeworld_name, homeworld_orbital_index, species_name, _cert_strength, certificate_json, announce_timestamp, announce_signature, first_discovered_at) =
+            row.map_err(|e| anyhow::Error::new(e).context("reading discovered_systems row"))?;
+        let host_node_pubkey: [u8; 32] = host_node_pubkey.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!("discovered_systems.host_node_pubkey must be 32 bytes")
+        })?;
+        let genesis_pubkey: [u8; 32] = genesis_pubkey.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!("discovered_systems.genesis_pubkey must be 32 bytes")
+        })?;
+        let proof: SystemLegitimacyProof = serde_json::from_str(&certificate_json)
+            .map_err(|e| anyhow::anyhow!("parsing stored legitimacy proof: {e}"))?;
+        out.push(GalaxySystemAnnouncement {
+            system_id,
+            name,
+            status,
+            host_peer_id,
+            host_node_pubkey,
+            genesis_pubkey,
+            star_genome,
+            homeworld_name,
+            homeworld_orbital_index: homeworld_orbital_index.map(|v| v as u8),
+            species_name,
+            // WHY first_discovered_at: the v7 schema stores no original
+            // commit time; see the function docs for the proxy disclosure.
+            created_at: first_discovered_at,
+            announce_timestamp,
+            is_live_ceremony: false,
+            proof,
+            host_signature: announce_signature,
+        });
+    }
+    Ok(out)
+}
+
+/// Newborn star 3D position for the `GenesisCeremony` UI event — the
+/// galactic coordinates reconstructed from `(star_genome, genesis_pubkey)`.
+///
+/// * Side effects: none (pure; reads nothing).
+pub fn newborn_position(
+    _conn: &Connection,
+    star_genome: &[u8],
+    genesis_pubkey: &[u8; 32],
+) -> [f64; 3] {
+    // The DB is not consulted: position is a pure genome function (§10.1).
+    let _ = _conn;
+    match genesis::reconstruct_system_from_genome("", star_genome, genesis_pubkey) {
+        Ok(system) => [system.position.x, system.position.y, system.position.z],
+        Err(_) => [0.0; 3],
+    }
+}
+
+/// Resolve provider star systems (`ProviderSystemPosition`) for the
+/// genesis-ceremony beams: map each provider pubkey to the known host's
+/// discovered-system coordinates (`provider_pubkeys` ->
+/// `discovered_systems.host_node_pubkey`, Step 2 §4.2.6).
+///
+/// * Side effects: none (reads only).  Unknown pubkeys are skipped — a
+///   provider without a locally-known system simply contributes no beam.
+pub fn provider_system_positions(
+    conn: &Connection,
+    provider_pubkeys: &[Vec<u8>],
+) -> AnyhowResult<Vec<ProviderSystemPosition>> {
+    let mut out = Vec::new();
+    for pk in provider_pubkeys {
+        let row: Option<(String, String, f64, f64, f64)> = conn
+            .query_row(
+                "SELECT system_id, name, x, y, z FROM discovered_systems
+                 WHERE host_node_pubkey = ?1 ORDER BY system_id ASC LIMIT 1",
+                [pk.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(|e| anyhow::Error::new(e).context("resolving provider system"))?;
+        if let Some((system_id, name, x, y, z)) = row {
+            out.push(ProviderSystemPosition {
+                system_id,
+                name,
+                position: [x, y, z],
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,23 +1719,33 @@ mod tests {
         init_db(":memory:").expect("fresh in-memory db at schema v7")
     }
 
-    /// Assert that a mutated announcement is rejected with an error whose
-    /// message contains at least one of `needles`.
+    /// Assert that a mutated announcement — RE-SIGNED by the (malicious)
+    /// host's own secret key so the outer `host_signature` is valid — is
+    /// still rejected by the specific INNER gate named in `needle`.
     ///
-    /// WHY any-of: the outer host signature covers the certificate's
-    /// provider bytes (`proof_payload`), so mutations inside the cert trip
-    /// the host-signature gate before the deeper in-certificate checks.
-    /// Every gate rejecting the mutant satisfies TC-016-013; the needles
-    /// name both the generic gate and the specific deep check.
-    fn expect_reject(mutant: &GalaxySystemAnnouncement, needles: &[&str], case: &str) {
-        let err = match verify_galaxy_announcement(mutant, &[], &[]) {
+    /// WHY re-sign (SE #1692 Chunk 2 hardening): in a real attack the
+    /// malicious host controls its own keypair and validly signs the outer
+    /// signature around a forged/0-provider/Sybil/duplicate inner
+    /// certificate or an uncommitted status.  Without re-signing, the
+    /// tampered payload trips the outer host-signature gate first and the
+    /// deep gates are never exercised; with re-signing, every case reaches
+    /// and kills the gate it was written for.
+    fn expect_reject_resigned(
+        host_secret: &[u8; 32],
+        mutant: &GalaxySystemAnnouncement,
+        needle: &str,
+        case: &str,
+    ) {
+        let mut resigned = mutant.clone();
+        sign_galaxy_announcement(host_secret, &mut resigned).expect("malicious host re-signs");
+        let err = match verify_galaxy_announcement(&resigned, &[], &[]) {
             Err(e) => e,
-            Ok(_) => panic!("case {case}: mutation must be rejected"),
+            Ok(_) => panic!("case {case}: re-signed mutation must be rejected"),
         };
         let msg = err.to_string();
         assert!(
-            needles.iter().any(|n| msg.contains(n)),
-            "case {case}: error {msg:?} should contain one of {needles:?}"
+            msg.contains(needle),
+            "case {case}: error {msg:?} should contain {needle:?}"
         );
     }
 
@@ -1184,34 +2060,38 @@ mod tests {
         // Baseline sanity: the unmutated announcement verifies.
         assert!(verify_galaxy_announcement(&base, &[], &[]).is_ok());
 
+        // Every mutation below is RE-SIGNED by the malicious host's own key
+        // (expect_reject_resigned) so the outer host-signature gate passes
+        // and the named INNER gate is the one that kills the announcement —
+        // modelling the real attack where the host controls its own keypair.
+
         // Case 1 — tampered star_genome (flip 1 bit in genome[17]): the old
         // system_id no longer matches the one derived from the new genome.
         let mut c1 = base.clone();
         c1.star_genome[17] ^= 0x01;
-        expect_reject(&c1, &["does not match the derived id"], "1 tampered genome");
+        expect_reject_resigned(&host_sk, &c1, "does not match the derived id", "1 tampered genome");
 
-        // Case 2 — forged node_signature (flip 1 bit).
+        // Case 2 — forged node_signature (flip 1 bit): re-signed, the node
+        // self-signature fails inside verify_genesis_certificate.
         let mut c2 = base.clone();
         if let SystemLegitimacyProof::Certificate(cert) = &mut c2.proof {
             cert.node_signature[0] ^= 0x01;
         }
-        expect_reject(&c2, &["cryptographically invalid"], "2 forged node signature");
+        expect_reject_resigned(&host_sk, &c2, "cryptographically invalid", "2 forged node signature");
 
         // Case 3 — all-zero sentinel node_signature.
         let mut c3 = base.clone();
         if let SystemLegitimacyProof::Certificate(cert) = &mut c3.proof {
             cert.node_signature = vec![0u8; 64];
         }
-        expect_reject(&c3, &["sentinel"], "3 sentinel node signature");
+        expect_reject_resigned(&host_sk, &c3, "sentinel", "3 sentinel node signature");
 
         // Case 4 — forged provider signature (flip 1 bit).
         let mut c4 = base.clone();
         if let SystemLegitimacyProof::Certificate(cert) = &mut c4.proof {
             cert.verification_signatures[0].signature[0] ^= 0x01;
         }
-        // Provider signature bytes are covered by the outer host signature
-        // (proof_payload), so this trips the host-sig gate first.
-        expect_reject(&c4, &["host_signature is invalid", "cryptographically invalid"], "4 forged provider signature");
+        expect_reject_resigned(&host_sk, &c4, "cryptographically invalid", "4 forged provider signature");
 
         // Case 5 — 0-provider solo cert claiming homestar.
         let mut c5 = base.clone();
@@ -1220,7 +2100,7 @@ mod tests {
             cert.provider_pubkeys.clear();
             cert.strength = entropy::CertStrength::Invalid;
         }
-        expect_reject(&c5, &["host_signature is invalid", "zero entropy provider"], "5 solo cert");
+        expect_reject_resigned(&host_sk, &c5, "zero entropy provider", "5 solo cert");
 
         // Case 6 — self-signed Sybil provider (provider == node pubkey).
         let mut c6 = base.clone();
@@ -1236,7 +2116,7 @@ mod tests {
             cert.verification_signatures[0] = self_sig;
             cert.provider_pubkeys[0] = cert.node_pubkey.clone();
         }
-        expect_reject(&c6, &["host_signature is invalid", "Sybil"], "6 self-signed provider");
+        expect_reject_resigned(&host_sk, &c6, "Sybil", "6 self-signed provider");
 
         // Case 7 — duplicate provider pubkey (same key under a second index).
         let mut c7 = base.clone();
@@ -1247,7 +2127,7 @@ mod tests {
             cert.verification_signatures[1] = dup;
             cert.provider_pubkeys[1] = prov0_pk.to_vec();
         }
-        expect_reject(&c7, &["host_signature is invalid", "duplicate provider_pubkey"], "7 duplicate provider");
+        expect_reject_resigned(&host_sk, &c7, "duplicate provider_pubkey", "7 duplicate provider");
 
         // Case 7b — duplicate provider_index with distinct pubkeys.
         let mut c7b = base.clone();
@@ -1258,39 +2138,48 @@ mod tests {
             cert.verification_signatures[1] = dup;
             cert.provider_pubkeys[1] = prov1_pk.to_vec();
         }
-        expect_reject(&c7b, &["host_signature is invalid", "duplicate provider_index"], "7b duplicate index");
+        expect_reject_resigned(&host_sk, &c7b, "duplicate provider_index", "7b duplicate index");
 
-        // Case 8 — smuggled uncommitted status.
+        // Case 8 — smuggled uncommitted status (status gate fires before
+        // any signature check, so re-signing is a no-op but harmless).
         for bad in ["candidate", "discarded"] {
             let mut c8 = base.clone();
             c8.status = bad.to_string();
-            expect_reject(&c8, &["not a committed system status"], &format!("8 status {bad}"));
+            expect_reject_resigned(&host_sk, &c8, "not a committed system status", &format!("8 status {bad}"));
         }
 
         // Case 9 — host_peer_id / host_node_pubkey mismatch (PeerId of peer
-        // Z grafted onto peer X's key).
+        // Z grafted onto peer X's key).  Re-signed so the binding gate fires.
         let (_other_sk, other_pk) = keypair_from_label("tc-16-013-peer-z");
         let mut c9 = base.clone();
         c9.host_peer_id = peer_id_from_ed25519_pubkey(&other_pk).unwrap();
-        expect_reject(&c9, &["does not match the PeerId"], "9 peer id mismatch");
+        expect_reject_resigned(&host_sk, &c9, "does not match the PeerId", "9 peer id mismatch");
 
-        // Case 10 — forged outer host_signature (flip 1 bit).
+        // Case 10 — forged outer host_signature (flip 1 bit).  NOT re-signed:
+        // this is the one case whose subject IS the outer signature.
         let mut c10 = base.clone();
         c10.host_signature[0] ^= 0x01;
-        expect_reject(&c10, &["host_signature is invalid"], "10 forged host signature");
+        let err = match verify_galaxy_announcement(&c10, &[], &[]) {
+            Err(e) => e,
+            Ok(_) => panic!("case 10: forged host signature must be rejected"),
+        };
+        assert!(
+            err.to_string().contains("host_signature is invalid"),
+            "case 10: error should name the host-signature gate: {err}"
+        );
 
-        // Case 11 — empty / oversized name.
+        // Case 11 — empty / oversized name (gate fires before signing).
         let mut c11a = base.clone();
         c11a.name = String::new();
-        expect_reject(&c11a, &["must not be empty"], "11a empty name");
+        expect_reject_resigned(&host_sk, &c11a, "must not be empty", "11a empty name");
         let mut c11b = base.clone();
         c11b.name = "X".repeat(65);
-        expect_reject(&c11b, &["exceeding the"], "11b 65-char name");
+        expect_reject_resigned(&host_sk, &c11b, "exceeding the", "11b 65-char name");
 
         // Case 12 — truncated genome (127 bytes).
         let mut c12 = base.clone();
         c12.star_genome.pop();
-        expect_reject(&c12, &["exactly 128 bytes"], "12 truncated genome");
+        expect_reject_resigned(&host_sk, &c12, "exactly 128 bytes", "12 truncated genome");
 
         // Every adversarial case inserts zero rows: verify-then-ingest all
         // mutants into a fresh catalog and confirm it stays empty.
@@ -1447,5 +2336,229 @@ mod tests {
         );
         // Still exactly one row for this system_id.
         assert_eq!(count_discovered_systems(&conn).unwrap(), 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // TC-016-017 (SE Run #1692 Chunk 2): paginated catalog sync — server-side
+    // clamp to MAX_GALAXY_PAGE_SYSTEMS, strict system_id ordering, cursor
+    // correctness, and the <= 64 KiB frame cap.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn tc_016_017_catalog_pagination_clamp_order_and_frame_cap() {
+        let (host_sk, host_pk) = keypair_from_label("tc-16-017-host");
+        let providers = [provider("tc-16-017-provider", 0)];
+
+        // 27 verified committed systems + 3 candidate + 2 discarded rolls.
+        // Derivation: candidates/discarded are NEVER announced nor stored
+        // (Ruling 4A), so the catalog fixture only needs the 27 committed —
+        // the excluded 5 are asserted absent by construction.
+        let mut committed = Vec::new();
+        for i in 0..27u32 {
+            let genome = crate::crypto::shake256(format!("tc-16-017-genome-{i}").as_bytes(), 128);
+            committed.push(build_valid_announcement(
+                &host_sk,
+                &host_pk,
+                &format!("System-{i:03}"),
+                "fallow",
+                genome,
+                vec![(i % 8) as u8; 16],
+                &providers,
+                1_798_300_400 + i as i64,
+                None,
+            ));
+        }
+
+        // Client asks for limit: 50 — the server clamps to 12 per page.
+        let mut pages: Vec<Vec<GalaxySystemAnnouncement>> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut total = 0usize;
+        loop {
+            let page = paginate_catalog(&mut committed.clone(), cursor.as_deref(), 50);
+            // Frame cap: the serialized page must stay <= 64 KiB (TC-016-017)
+            // — measured BEFORE the destructive destructure below.
+            let frame_len = serde_json::to_vec(&page).expect("serialize page").len();
+            assert!(
+                frame_len <= crate::daemon::protocol::MAX_FRAME_SIZE,
+                "page frame of {frame_len} bytes exceeds MAX_FRAME_SIZE"
+            );
+            let GalaxyResponse::CatalogPage {
+                systems,
+                has_more,
+                next_after_system_id,
+            } = page
+            else {
+                panic!("expected a CatalogPage");
+            };
+            // Clamp: at most 12 systems per page.
+            assert!(
+                systems.len() <= MAX_GALAXY_PAGE_SYSTEMS,
+                "server must clamp limit=50 to {} per page",
+                MAX_GALAXY_PAGE_SYSTEMS
+            );
+            total += systems.len();
+            pages.push(systems);
+            match (has_more, next_after_system_id) {
+                (true, Some(next)) => cursor = Some(next),
+                (false, None) => break,
+                _ => panic!("has_more/next_after_system_id must agree"),
+            }
+        }
+        // Derivation: 27 systems at 12 per page -> pages of 12, 12, 3.
+        assert_eq!(
+            pages.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![12, 12, 3],
+            "27 systems paginate to 12/12/3"
+        );
+        assert_eq!(total, 27);
+        // Strict system_id ASC ordering and zero duplicates across pages.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut previous: Option<&str> = None;
+        for page in &pages {
+            for ann in page {
+                assert!(
+                    previous.map(|p| p < ann.system_id.as_str()).unwrap_or(true),
+                    "pages must be strictly ordered by system_id ASC"
+                );
+                previous = Some(&ann.system_id);
+                assert!(seen.insert(ann.system_id.clone()), "no duplicates across pages");
+                // Only committed statuses are ever catalogued.
+                assert!(
+                    COMMITTED_SYSTEM_STATUSES.contains(&ann.status.as_str()),
+                    "candidate/discarded systems must never appear (got {})",
+                    ann.status
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TC-016-019 (Chunk 2): NTP-style RTT-compensated clock offset, the
+    // local fast-path values, the sign/verify round-trip, and the high-RTT
+    // clamp.  Fixture values are the TEST-CASES-ISSUE-16.md §3 literals
+    // (TC-016-019), independently re-derived in Python.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn tc_016_019_clock_sample_attestation_and_high_rtt_clamp() {
+        // Non-identity fixture: t0 = 1_798_301_200_000,
+        // t3 = 1_798_301_200_148 (rtt = 148 ms != 0),
+        // host_unix_ms = 1_798_301_198_224 ->
+        // midpoint = t0 + rtt/2 = 1_798_301_200_074 ->
+        // offset = 1_798_301_198_224 - 1_798_301_200_074 = -1850 ms
+        // (non-zero and NEGATIVE — a sign-flipped implementation fails).
+        let sample = compute_clock_sample(1_798_301_200_000, 1_798_301_200_148, 1_798_301_198_224);
+        assert_eq!(sample.rtt_ms, 148, "derivation: t3 - t0");
+        assert_eq!(sample.clock_offset_ms, -1_850, "derivation: host - (t0 + rtt/2)");
+        assert!(sample.offset_sample_valid, "rtt 148 <= 10_000 keeps the sample");
+        // Sign-flip kill check: a +1850 implementation is wrong.
+        assert_ne!(sample.clock_offset_ms, 1_850);
+
+        // High-RTT clamp: rtt = 10_500 > 10_000 discards the offset SAMPLE
+        // while the liveness answer itself stays usable.
+        let noisy = compute_clock_sample(1_798_301_200_000, 1_798_301_210_500, 0);
+        assert_eq!(noisy.rtt_ms, 10_500);
+        assert!(!noisy.offset_sample_valid, "high-RTT sample must be discarded");
+
+        // At the exact boundary 10_000 the sample is still valid.
+        let boundary = compute_clock_sample(0, 10_000, 0);
+        assert!(boundary.offset_sample_valid, "rtt == 10_000 is inside the window");
+
+        // Signed attestation round-trip under 'starbitrage/system_clock'.
+        let (host_sk, host_pk) = keypair_from_label("tc-16-019-host");
+        let mut att = SignedClockAttestation {
+            system_id: "deadbeef".repeat(4),
+            host_peer_id: peer_id_from_ed25519_pubkey(&host_pk).unwrap(),
+            host_node_pubkey: host_pk,
+            nonce: 0xC0FFEE,
+            host_unix_ms: 1_798_301_198_224,
+            signature: Vec::new(),
+        };
+        sign_clock_attestation(&host_sk, &mut att).expect("host signs attestation");
+        assert!(
+            verify_clock_attestation(&att),
+            "attestation must verify under the system_clock domain"
+        );
+        // Tampering with the host clock invalidates the signature
+        // (a malicious relay cannot forge host_unix_ms, TC-016-021 case 5).
+        let mut forged = att.clone();
+        forged.host_unix_ms += 60_000;
+        assert!(
+            !verify_clock_attestation(&forged),
+            "tampered host_unix_ms must fail verification"
+        );
+        // Nonce binding: a replayed attestation under a different nonce
+        // fails (the initiator checks att.nonce == request nonce).
+        let mut replayed = att.clone();
+        replayed.nonce ^= 1;
+        assert!(!verify_clock_attestation(&replayed), "nonce is signed material");
+
+        // Local fast-path semantics (Step 2 §4.3.1): the local daemon
+        // answering for itself yields rtt = 0 / offset = 0 by definition.
+        let local = compute_clock_sample(1_798_301_200_000, 1_798_301_200_000, 1_798_301_200_000);
+        assert_eq!((local.rtt_ms, local.clock_offset_ms), (0, 0));
+    }
+
+    // -------------------------------------------------------------------------
+    // TC-016-021 (Chunk 2): the bounded 1-hop forwarding decision matrix.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn tc_016_021_probe_action_matrix() {
+        use ProbeAction::*;
+        // Case 1 — local target: answered locally regardless of hop budget.
+        assert_eq!(probe_action(true, 0), AnswerLocally);
+        assert_eq!(probe_action(true, 1), AnswerLocally);
+        // Case 1 — zero-hop forwarding refusal: a non-self target with a
+        // consumed budget is NEVER forwarded (no multi-hop loops).
+        assert_eq!(probe_action(false, 0), RefuseZeroHop);
+        // The relay leg: hop_limit == 1 forwards with the budget CONSUMED.
+        assert_eq!(probe_action(false, 1), ForwardWithZeroHops);
+        // Case 2 — amplification guard: hop_limit > 1 is rejected outright
+        // so the relay NEVER emits an outbound request with a live budget.
+        assert_eq!(probe_action(false, 2), RefuseOversizedHopLimit);
+        assert_eq!(probe_action(false, 5), RefuseOversizedHopLimit);
+        assert_eq!(probe_action(false, 255), RefuseOversizedHopLimit);
+    }
+
+    // -------------------------------------------------------------------------
+    // TC-016-022 (Chunk 2): rate-limited inbound requests ALWAYS answer
+    // the ResponseChannel explicitly — the wire shapes + serde contracts.
+    // (The handler-side "never drop the channel" invariant is structural:
+    // both handlers answer before returning on the rate-limit path.)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn tc_016_022_rate_limited_response_shapes() {
+        // The explicit rate-limit NACK on /starbitrage/galaxy.
+        let nack = GalaxyResponse::Ack {
+            ok: false,
+            rate_limited: true,
+        };
+        let json = serde_json::to_string(&nack).expect("serialize Ack");
+        let back: GalaxyResponse = serde_json::from_str(&json).expect("deserialize Ack");
+        match back {
+            GalaxyResponse::Ack { ok, rate_limited } => {
+                assert!(!ok && rate_limited, "rate-limit NACK fields round-trip");
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        // The explicit rate-limit answer on /starbitrage/system.
+        let rl = SystemProbeResponse::RateLimited;
+        let json = serde_json::to_string(&rl).expect("serialize RateLimited");
+        let back: SystemProbeResponse = serde_json::from_str(&json).expect("deserialize RateLimited");
+        assert!(matches!(back, SystemProbeResponse::RateLimited));
+        // Unreachable carries a descriptive reason (never a dropped channel).
+        let un = SystemProbeResponse::Unreachable {
+            reason: "forwarded probe timed out".to_string(),
+        };
+        let json = serde_json::to_string(&un).unwrap();
+        assert!(json.contains("timed out"));
+        // A probe request round-trips (the wire contract for Chunk 3).
+        let req = SystemClockProbeRequest {
+            system_id: "ab".repeat(16),
+            target_peer_id: "12D3KooWProbeTarget".to_string(),
+            nonce: 42,
+            hop_limit: 1,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: SystemClockProbeRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
     }
 }

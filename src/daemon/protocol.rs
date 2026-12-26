@@ -60,6 +60,17 @@ pub const KEEPALIVE_PROTOCOL_ID: &str = "/starbitrage/keepalive";
 /// so old and new nodes never half-understand each other's verdicts.
 pub const REACHABILITY_PROTOCOL_ID: &str = "/starbitrage/reachability";
 
+/// Starbitrage galaxy catalog sync + ceremony gossip protocol identifier
+/// (issue #16 / AC3+AC4, SE Run #1692).  Versionless per #112 A4 —
+/// compatibility is gated by the handshake `protocol_version`
+/// (`supports_galaxy_v1_1`, TC-016-016), never by a protocol suffix.
+pub const GALAXY_PROTOCOL_ID: &str = "/starbitrage/galaxy";
+
+/// Starbitrage peer-routed signed clock & liveness probe protocol
+/// identifier (issue #16 / AC4, SE Run #1692).  Same versionless rule as
+/// [`GALAXY_PROTOCOL_ID`].
+pub const SYSTEM_PROBE_PROTOCOL_ID: &str = "/starbitrage/system";
+
 /// Current Starbitrage application protocol version.
 ///
 /// Issue #112 A4 unified wire suite (2026-12): v0.9.0 collapses the
@@ -73,12 +84,23 @@ pub const REACHABILITY_PROTOCOL_ID: &str = "/starbitrage/reachability";
 ///
 /// Minor/patch bumps within major `1` are FORWARD COMPATIBLE: a `1.0.0`
 /// node accepts `1.2.0` peers (TC-112-023/024).
-pub const PROTOCOL_VERSION: &str = "1.0.0";
+///
+/// v0.10.0 (issue #16, SE Run #1692): MINOR bump `1.0.0 -> 1.1.0` — the
+/// galaxy catalog (`/starbitrage/galaxy`) and peer-routed system probe
+/// (`/starbitrage/system`) join the suite.  `1.1.0` and `1.0.0` (v0.9.2)
+/// peers remain mutually compatible (`handshake_compatible` accepts the
+/// minor window both ways, TC-016-016); `sbd` NEVER sends an outbound
+/// galaxy/system request to a peer whose handshake advertised `< 1.1.0`
+/// (`PeerInfo::supports_galaxy_v1_1`, AC9).
+pub const PROTOCOL_VERSION: &str = "1.1.0";
 
 /// Minimum protocol version this node will accept.
 ///
-/// The #112 A4 cutover is a hard breaking change (major reset to 1), so the
-/// floor equals the current protocol version.
+/// The #112 A4 cutover is a hard breaking change (major reset to 1).
+/// v0.10.0 (#16, SE Run #1692): the suite MINOR-bumps to `1.1.0` but the
+/// floor STAYS at `1.0.0` — `1.0.0` (v0.9.2) peers remain fully compatible
+/// (Ruling 6A / AC9) and are merely excluded from the new galaxy/system
+/// streams via `PeerInfo::supports_galaxy_v1_1` capability gating.
 pub const MIN_PROTOCOL_VERSION: &str = "1.0.0";
 
 // =============================================================================
@@ -1055,18 +1077,19 @@ mod tests {
 
     // TC-89-106 (re-baselined for the #111 protocol 3.0.0 cutover, SE run
     // #1636 Chunk 1; re-baselined again for the #112 A4 unified wire suite,
-    // SE run #1662 Chunk 2): the protocol constants are "1.0.0" — the wire
-    // suite version is now the single compatibility authority (the 0.7.1
-    // "2.0.0" and 0.8.0 "3.0.0" expectations are both superseded).
+    // SE run #1662 Chunk 2; RE-BASELINED for the #16 minor bump to 1.1.0,
+    // SE run #1692 Chunk 2): the wire suite version is the single
+    // compatibility authority; the 1.1.0 minor bump keeps the 1.0.0 floor
+    // (a 1.1.0 node still accepts 1.0.0 v0.9.2 peers, TC-016-016).
     #[test]
     fn tc_89_106_protocol_version_bumped_to_1_0_0() {
         assert_eq!(
-            PROTOCOL_VERSION, "1.0.0",
-            "protocol version must be 1.0.0 for the 0.9.0 unified wire suite (#112 A4)"
+            PROTOCOL_VERSION, "1.1.0",
+            "protocol version must be 1.1.0 for the 0.10.0 galaxy/system suite addition (#16)"
         );
         assert_eq!(
             MIN_PROTOCOL_VERSION, "1.0.0",
-            "minimum compatible protocol version must be 1.0.0 (hard cutover)"
+            "minimum compatible protocol version stays 1.0.0 (minor-forward compatibility, Ruling 6A)"
         );
     }
 
@@ -1075,21 +1098,30 @@ mod tests {
     // re-baselined to the #112 A4 1.0.0 suite, SE run #1662 Chunk 2)
     // -------------------------------------------------------------------------
 
-    // TC-111-001: constants are 1.0.0 and the 1.0.0 <-> 2.0.0 pairing is
-    // mutually incompatible in both directions (2.0.0 doubles as the
-    // adversarial major-bump peer for TC-112-025).
+    // TC-111-001 (RE-BASELINED for the #16 minor bump, SE Run #1692 Chunk 2):
+    // constants are 1.1.0/1.0.0 and the 1.1.0 <-> 1.0.0 pairing is
+    // MUTUALLY compatible (same major, minor window both ways) — the
+    // v0.9.2 coexistence gate (TC-016-016).  2.0.0 remains the adversarial
+    // major-bump peer (doubles for TC-112-025).
     #[test]
     fn tc_111_001_protocol_1_0_0_constants_and_compatibility() {
-        assert_eq!(PROTOCOL_VERSION, "1.0.0");
+        assert_eq!(PROTOCOL_VERSION, "1.1.0");
         assert_eq!(MIN_PROTOCOL_VERSION, "1.0.0");
         // Derivation: both sides run major 1, so same-version peers accept.
-        assert!(is_compatible("1.0.0", "1.0.0"));
+        assert!(is_compatible("1.1.0", "1.1.0"));
+        // Derivation (#16 / TC-016-016): minor-forward window — a 1.1.0
+        // node accepts a 1.0.0 (v0.9.2) peer and vice versa.
+        assert!(is_compatible("1.1.0", "1.0.0"));
+        assert!(is_compatible("1.0.0", "1.1.0"));
+        // Full bidirectional pairing with matching floors: compatible.
+        assert!(handshake_compatible("1.1.0", "1.0.0", "1.0.0", "1.0.0"));
+        assert!(handshake_compatible("1.0.0", "1.0.0", "1.1.0", "1.0.0"));
         // Derivation: is_compatible() requires equal majors; 1 != 2, so a
-        // major-bumped (2.0.0) peer is rejected by a 1.0.0 node in both
+        // major-bumped (2.0.0) peer is rejected by a 1.1.0 node in both
         // directions, producing UPGRADE_REQUIRED instead of a mid-handshake
         // failure.
-        assert!(!is_compatible("1.0.0", "2.0.0"));
-        assert!(!is_compatible("2.0.0", "1.0.0"));
+        assert!(!is_compatible("1.1.0", "2.0.0"));
+        assert!(!is_compatible("2.0.0", "1.1.0"));
     }
 
     // TC-111-002: a fully populated 1.0.0 handshake payload round-trips
@@ -1195,7 +1227,10 @@ mod tests {
         // The legacy decoder ignores the extension fields cleanly.
         let legacy: LegacyHandshake = serde_json::from_str(&modern_json)
             .expect("legacy decoder must ignore unknown extension fields");
-        assert_eq!(legacy.protocol_version, "1.0.0");
+        // RE-BASELINE (SE Run #1692 Chunk 2): the modern payload now
+        // advertises 1.1.0 (#16 minor bump) — the legacy four-field decoder
+        // mirrors whatever the modern payload pins.
+        assert_eq!(legacy.protocol_version, PROTOCOL_VERSION);
 
         // Derivation: is_compatible() requires equal major versions; the
         // 2.0.0 node therefore sees a 1.0.0 peer as incompatible.
@@ -1295,13 +1330,14 @@ mod tests {
         assert!(verify_announcement_signature(&signed));
     }
 
-    // TC-112-022 (#112 A4): wire version + default bootstrap constants.
+    // TC-112-022 (#112 A4; RE-BASELINED for the #16 minor bump, SE Run #1692
+    // Chunk 2): wire version + default bootstrap constants.
     #[test]
     fn tc_112_022_wire_suite_constants() {
-        // Derivation (A4): the unified wire suite is 1.0.0; both the
-        // advertised version and the acceptance floor are pinned literally
-        // so a partial bump cannot slip through.
-        assert_eq!(PROTOCOL_VERSION, "1.0.0");
+        // Derivation (A4 + #16): the unified wire suite is 1.1.0 (galaxy +
+        // system probe join at v0.10.0); the acceptance FLOOR stays 1.0.0
+        // (Ruling 6A — v0.9.2 peers remain compatible).
+        assert_eq!(PROTOCOL_VERSION, "1.1.0");
         assert_eq!(MIN_PROTOCOL_VERSION, "1.0.0");
         // Derivation (#120 public cutover, re-baselined at v0.9.2): the
         // Galactic Center hostname moved to starbitrage.roguesignal.io
@@ -1312,6 +1348,28 @@ mod tests {
                 .contains("starbitrage.roguesignal.io"),
             "DEFAULT_GALACTIC_CENTER_ADDR must stay at starbitrage.roguesignal.io for 0.9.2"
         );
+        // TC-016-016 (#16, SE Run #1692 Chunk 2): the two new suite members
+        // are the versionless /starbitrage/* stream ids; capability is
+        // negotiated by the handshake version (PeerInfo::supports_galaxy_
+        // v1_1), never by a suffix.
+        assert_eq!(GALAXY_PROTOCOL_ID, "/starbitrage/galaxy");
+        assert_eq!(SYSTEM_PROBE_PROTOCOL_ID, "/starbitrage/system");
+        let _ = libp2p::StreamProtocol::new(GALAXY_PROTOCOL_ID);
+        let _ = libp2p::StreamProtocol::new(SYSTEM_PROBE_PROTOCOL_ID);
+        // The 1.1.0 <-> 1.0.0 coexistence gate (AC9): a v0.10.0 node and a
+        // v0.9.2 peer accept each other bidirectionally.
+        assert!(handshake_compatible(
+            PROTOCOL_VERSION,
+            MIN_PROTOCOL_VERSION,
+            "1.0.0",
+            "1.0.0"
+        ));
+        assert!(handshake_compatible(
+            "1.0.0",
+            "1.0.0",
+            PROTOCOL_VERSION,
+            MIN_PROTOCOL_VERSION
+        ));
     }
 
     // TC-112-023 (#112 A4): the bidirectional SemVer compatibility matrix
