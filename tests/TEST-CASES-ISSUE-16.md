@@ -559,6 +559,13 @@ ssh -n nova-staging@localhost 'chmod +x /tmp/verify-v0100-se1692.sh && /tmp/veri
 # Covers: TC-V0100-E2E-01 .. TC-V0100-E2E-06
 set -euo pipefail
 
+# Non-TTY keystore passphrase (src/daemon/passphrase.rs:21)
+unset STARBITRAGE_KEYSTORE_PASSPHRASE_FILE CREDENTIALS_DIRECTORY
+export STARBITRAGE_KEYSTORE_PASSPHRASE="se1692-staging-e2e-passphrase"
+
+# Hermetic bootstrap placeholder (#23: empty bootstrap_nodes falls back to production GC)
+DEAD_BOOTSTRAP="/ip4/127.0.0.1/tcp/1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"
+
 BIN_DIR="${STARBITRAGE_BIN_DIR:-$HOME/starbitrage-staging/bin}"
 SBD="${BIN_DIR}/sbd"
 SB="${BIN_DIR}/sb"
@@ -675,7 +682,7 @@ unix_socket = "${WORK}/node-b/sbd.sock"
 
 [network]
 listen_addrs = ["/ip4/127.0.0.1/tcp/${PORT_B}"]
-bootstrap_nodes = []
+bootstrap_nodes = ["${DEAD_BOOTSTRAP}"]
 favored_peers = []
 kad_mode = "server"
 relay_enabled = true
@@ -786,14 +793,27 @@ for _ in $(seq 1 40); do
     sleep 0.5
 done
 [[ "${PC_A}" -ge 1 && "${PC_C}" -ge 1 ]] || fail "Topology did not form: A peers=${PC_A}, C peers=${PC_C}"
-pass "TC-V0100-E2E-02: 3-node v0.10.0 / wire 1.1.0 topology formed (A <-> B <-> C, C listen_addrs=[])"
+STATUS_C="$(rpc_call "${WORK}/node-c/sbd.sock" "node.status" "{}")"
+PEER_C="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["result"]; assert d["version"]=="0.10.0" and d["protocol_version"]=="1.1.0", d; print(d["peer_id"])' "${STATUS_C}")"
+PEERS_A="$(rpc_call "${WORK}/node-a/sbd.sock" "node.peers" "{}")"
+python3 - "${PEERS_A}" "${PEER_B}" "${PEER_C}" <<'PY'
+import json, sys
+peers = json.loads(sys.argv[1])["result"]
+peer_b, peer_c = sys.argv[2], sys.argv[3]
+connected = {p["peer_id"] for p in peers if str(p.get("state", "")).lower() == "connected"}
+assert peer_b in connected, f"Node A is not connected to relay B ({peer_b}): {peers}"
+assert peer_c not in connected, f"Node A must NOT have a direct Connected link to isolated Node C ({peer_c}): {peers}"
+PY
+pass "TC-V0100-E2E-02: 3-node v0.10.0 / wire 1.1.0 topology formed (A <-> B <-> C; verified A has no direct link to C)"
 
-# Start background WS event recorder on Node A before genesis on C
+# Start background WS event recorder + masked-frame subscriber on Node A before genesis on C
 WS_LOG="${WORK}/ws-events.jsonl"
-python3 - "127.0.0.1" "${WEB_PORT_A}" "${WS_LOG}" <<'PY' &
-import base64, hashlib, json, os, socket, struct, sys
+WS_CMD="${WORK}/ws-cmd.jsonl"
+: > "${WS_CMD}"
+python3 - "127.0.0.1" "${WEB_PORT_A}" "${WS_LOG}" "${WS_CMD}" <<'PY' &
+import base64, os, select, socket, struct, sys
 
-host, port, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+host, port, out_path, cmd_path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 key = base64.b64encode(os.urandom(16)).decode("ascii")
 s = socket.create_connection((host, port), timeout=10)
 req = (
@@ -814,7 +834,23 @@ while b"\r\n\r\n" not in hdr:
 if b"101 " not in hdr.split(b"\r\n", 1)[0]:
     sys.exit(1)
 buf = hdr.split(b"\r\n\r\n", 1)[1]
-s.settimeout(60.0)
+s.settimeout(10.0)
+
+def send_masked(opcode, data):
+    mask = os.urandom(4)
+    n = len(data)
+    header = bytearray([0x80 | opcode])
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", n))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    s.sendall(bytes(header) + masked)
 
 def recv_exact(n):
     global buf
@@ -826,8 +862,22 @@ def recv_exact(n):
     out, buf = buf[:n], buf[n:]
     return out
 
+cmd_offset = 0
 with open(out_path, "a", buffering=1) as fh:
     while True:
+        if os.path.exists(cmd_path):
+            with open(cmd_path, "rb") as cf:
+                cf.seek(cmd_offset)
+                new_data = cf.read()
+                cmd_offset = cf.tell()
+            for line in new_data.splitlines():
+                line = line.strip()
+                if line:
+                    send_masked(1, line)
+        if not buf:
+            r, _, _ = select.select([s], [], [], 0.2)
+            if not r:
+                continue
         h = recv_exact(2)
         if not h:
             break
@@ -842,6 +892,8 @@ with open(out_path, "a", buffering=1) as fh:
             break
         if opcode == 1:
             fh.write(payload.decode("utf-8", errors="replace") + "\n")
+        elif opcode == 9:
+            send_masked(10, payload)
         elif opcode == 8:
             break
 PY
@@ -889,6 +941,8 @@ done
 grep -q '"genesis_ceremony"' "${WS_LOG}" || fail "WS log did not capture genesis_ceremony event"
 SYS_JSON="$(curl -fsS "${BASE_URL}/api/v1/systems/${GLOBAL_SYS_ID}")"
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["star"] and len(d["planets"])>=1, "missing bodies"; raw=sys.argv[1].lower(); assert "12d3koow" not in raw and "peer_id" not in raw and "relay-only" not in raw, "P2P plumbing leaked"' "${SYS_JSON}"
+# Subscribe WS client to GLOBAL_SYS_ID via RFC-6455 masked watch_system frame
+printf '{"type":"watch_system","system_id":"%s"}\n' "${GLOBAL_SYS_ID}" >> "${WS_CMD}"
 pass "TC-V0100-E2E-03: Live genesis on C propagated via /starbitrage/galaxy + WS genesis_ceremony + full API reconstruction"
 
 # TC-V0100-E2E-04: Bounded 1-hop signed clock probe A -> B -> C
@@ -904,10 +958,19 @@ sleep 6  # past 5s server-side clock cache TTL
 
 CLK_OFF="$(curl -fsS "${BASE_URL}/api/v1/systems/${GLOBAL_SYS_ID}/clock")"
 python3 -c 'import json,sys; c=json.loads(sys.argv[1]); assert c["online"] is False, c' "${CLK_OFF}"
+WS_OFFLINE=0
+for _ in $(seq 1 20); do
+    if grep -q '"system_offline"' "${WS_LOG}"; then
+        WS_OFFLINE=1
+        break
+    fi
+    sleep 0.5
+done
+[[ "${WS_OFFLINE}" -eq 1 ]] || fail "WS log did not capture system_offline event"
 # Full system endpoint must still return 200 with deterministic orbital payload while offline
 curl -fsS "${BASE_URL}/api/v1/systems/${GLOBAL_SYS_ID}" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["planets"])>=1'
 
-# Restart C and verify recovery to online == true
+# Restart C and verify recovery to online == true + WS system_online
 "${SBD}" --config "${WORK}/node-c/config.toml" >> "${WORK}/node-c/sbd.log" 2>&1 &
 PID_C=$!
 PIDS+=("${PID_C}")
@@ -924,7 +987,16 @@ for _ in $(seq 1 20); do
     sleep 1
 done
 [[ "${RECOVERED}" -eq 1 ]] || fail "System did not recover to online=true after restarting Node C"
-pass "TC-V0100-E2E-05: Offline dimmed-state transition and online recovery verified"
+WS_ONLINE=0
+for _ in $(seq 1 20); do
+    if grep -q '"system_online"' "${WS_LOG}"; then
+        WS_ONLINE=1
+        break
+    fi
+    sleep 0.5
+done
+[[ "${WS_ONLINE}" -eq 1 ]] || fail "WS log did not capture system_online event"
+pass "TC-V0100-E2E-05: Offline dimmed-state transition (system_offline) and online recovery (system_online) verified"
 
 # TC-V0100-E2E-06: Teardown validated via EXIT trap
 pass "TC-V0100-E2E-06: Staging E2E suite complete; trap teardown armed"
