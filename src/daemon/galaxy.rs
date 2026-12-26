@@ -1576,6 +1576,38 @@ pub fn provider_system_positions(
     Ok(out)
 }
 
+/// Update a discovered system's liveness record (TC-016-028 / AC7).
+///
+/// * `online = true` stamps `last_seen_online_at = now_ms`; `false` clears
+///   it to NULL.  Returns the PREVIOUS online state so callers emit
+///   transition events (`system_online` / `system_offline`) only on flips.
+/// * Side effects: writes `discovered_systems.last_seen_online_at`.
+pub fn touch_discovered_liveness(
+    conn: &Connection,
+    system_id: &str,
+    online: bool,
+    now_ms: i64,
+) -> AnyhowResult<bool> {
+    let previous_online: Option<i64> = conn
+        .query_row(
+            "SELECT last_seen_online_at FROM discovered_systems WHERE system_id = ?1",
+            [system_id],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+        .map_err(|e| anyhow::Error::new(e).context("reading liveness"))?;
+    conn.execute(
+        "UPDATE discovered_systems SET last_seen_online_at = ?2 WHERE system_id = ?1",
+        rusqlite::params![system_id, if online { Some(now_ms) } else { None }],
+    )
+    .map_err(|e| anyhow::Error::new(e).context("updating liveness"))?;
+    Ok(previous_online.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

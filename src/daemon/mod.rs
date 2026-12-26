@@ -18,3 +18,4 @@ pub mod peers;
 pub mod protocol;
 pub mod reputation;
 pub mod transport;
+pub mod web;

@@ -32,6 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+use tokio::sync::mpsc as mpsc_web;
+use tokio::sync::oneshot;
 use tokio::time::interval;
 
 use starbitrage::crypto;
@@ -297,6 +299,16 @@ struct Args {
     /// Overwrite an existing config when using --init-config.
     #[arg(long, requires = "init_config")]
     force: bool,
+
+    /// Enable the built-in read-only Star System Visualizer web server
+    /// (overrides [web] enabled = false in the config file).
+    #[arg(long)]
+    web: bool,
+
+    /// Address and port for the visualizer web server (ip:port).  Passing
+    /// this flag enables the server even when [web] enabled = false.
+    #[arg(long, value_name = "ADDR:PORT")]
+    web_listen: Option<String>,
 }
 
 // =============================================================================
@@ -1308,6 +1320,25 @@ async fn run() -> Result<()> {
     let mut app_ping_nonce: u64 = 0;
 
     // -------------------------------------------------------------------------
+    // #16 (SE Run #1692 Chunk 3): [web] CLI overrides.  `--web` force-enables
+    // the read-only visualizer server; `--web-listen <ADDR:PORT>` overrides
+    // the bind address AND implies --web.  Validation happens BEFORE any
+    // bind (TC-016-023 step 4) so a malformed address fails startup loudly.
+    // -------------------------------------------------------------------------
+    if args.web || args.web_listen.is_some() {
+        cfg.web.enabled = true;
+    }
+    if let Some(listen) = args.web_listen.as_deref() {
+        cfg.web.listen_addr = listen.to_string();
+    }
+    cfg.web
+        .parse_listen_addr()
+        .context("invalid [web] listen address")?;
+    cfg.web
+        .validate_cors_origins()
+        .context("invalid [web] cors_origins")?;
+
+    // -------------------------------------------------------------------------
     // #16 (SE Run #1692 Chunk 2): galaxy state — event bus for the (Chunk 3)
     // WebSocket server, the trusted-bootstrap PeerId set, peer-routed probe
     // bookkeeping, and the live-ceremony outbox drained by the broadcast
@@ -1350,6 +1381,34 @@ async fn run() -> Result<()> {
             );
         }
         tracing::info!(count, "Galaxy startup sync complete");
+    }
+
+    // -------------------------------------------------------------------------
+    // #16 (SE Run #1692 Chunk 3): read-only visualizer server.  Opt-in via
+    // [web] enabled or --web / --web-listen; port 0 binds an OS-assigned
+    // ephemeral port (tests).  The probe command receiver feeds the select
+    // arm below; the galaxy event bus is shared with the WS broadcaster.
+    // -------------------------------------------------------------------------
+    let mut web_probe_rx: Option<mpsc_web::UnboundedReceiver<starbitrage::daemon::web::ClockProbeCmd>> = None;
+    let mut web_handle: Option<starbitrage::daemon::web::WebHandle> = None;
+    if cfg.web.enabled {
+        let db_for_web = Arc::clone(&db);
+        match starbitrage::daemon::web::spawn_server(
+            &cfg.web,
+            db_for_web,
+            galaxy_events.clone(),
+        )
+        .await
+        {
+            Ok(mut handle) => {
+                tracing::info!(addr = %handle.local_addr, "Star System Visualizer web server listening");
+                web_probe_rx = Some(handle.take_probe_rx());
+                web_handle = Some(handle);
+            }
+            Err(e) => {
+                tracing::error!(err = %e, "web server failed to bind — visualizer disabled");
+            }
+        }
     }
 
     tracing::info!(peer_id = %identity.peer_id, "sbd ready");
@@ -1421,6 +1480,28 @@ async fn run() -> Result<()> {
                                 &mut pending_probes,
                             );
                         }
+                    }
+                }
+
+                // #16 (SE Run #1692 Chunk 3): on-demand /api clock probes and
+                // the shared periodic watched-system probes arrive here as
+                // REAL P2P /starbitrage/system requests.
+                cmd = async {
+                    match web_probe_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    if let Some(cmd) = cmd {
+                        execute_clock_probe(
+                            cmd,
+                            &db,
+                            &identity,
+                            &peer_manager,
+                            &mut swarm,
+                            &galaxy_events,
+                            &mut pending_probes,
+                        );
                     }
                 }
 
@@ -1837,6 +1918,13 @@ async fn run() -> Result<()> {
     // -------------------------------------------------------------------------
     // 14. Cleanup
     // -------------------------------------------------------------------------
+    // #16 (SE Run #1692 Chunk 3): stop the read-only visualizer web server
+    // (its WS clients drain with the task; the socket unbinds with it).
+    if let Some(mut handle) = web_handle.take() {
+        handle.shutdown();
+        tracing::info!("Star System Visualizer web server stopped");
+    }
+
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
     }
@@ -5419,7 +5507,8 @@ struct SystemProbeState {
     >,
     pending_initiated: HashMap<
         libp2p::request_response::OutboundRequestId,
-        (String, u64, std::time::Instant, PeerId),
+        // (system_id, nonce, t0 unix ms, via peer, web reply channel)
+        (String, u64, i64, PeerId, Option<oneshot::Sender<starbitrage::daemon::web::ClockProbeAnswer>>),
     >,
 }
 
@@ -5535,9 +5624,169 @@ fn ingest_galaxy_announcement(
     inserted_or_updated
 }
 
+/// #16 (SE Run #1692 Chunk 3, TC-016-019/020/026): execute one web-triggered
+/// clock/liveness probe for `system_id` over the REAL P2P
+/// `/starbitrage/system` protocol and answer the command's one-shot reply.
+///
+/// * Local fast-path (`host_peer_id == local_peer_id`): answers immediately
+///   (`online = true`, `rtt_ms = Some(0)`, `clock_offset_ms = 0`,
+///   `host_unix_ms = Some(now_ms)`) and stamps liveness.
+/// * Direct leg: a connected `>= 1.1.0` host receives
+///   `SystemClockProbeRequest { hop_limit: 0 }`.
+/// * 1-hop leg: otherwise a connected `>= 1.1.0` mutual peer receives
+///   `hop_limit: 1` (the relay decrements to 0 toward the target).
+/// * No leg available: answers offline (`#7` offline target is normal).
+///
+/// The reply channel is registered in `SystemProbeState::pending_initiated`
+/// so `handle_system_probe_event` answers it on the verified attestation
+/// (or the OutboundFailure leg) — see the Response arm there.
+#[allow(clippy::too_many_arguments)]
+fn execute_clock_probe(
+    cmd: starbitrage::daemon::web::ClockProbeCmd,
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    identity: &NodeIdentity,
+    peer_manager: &PeerManager,
+    swarm: &mut starbitrage::daemon::transport::SbSwarm,
+    galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
+    pending_probes: &mut SystemProbeState,
+) {
+    use starbitrage::daemon::galaxy::{
+        load_discovered_system, touch_discovered_liveness, GalaxyUiEvent,
+    };
+    use starbitrage::daemon::web::ClockProbeAnswer;
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let checked_at_ms = now_ms;
+
+    let offline_answer = |rtt: Option<u64>| ClockProbeAnswer {
+        online: false,
+        host_unix_ms: None,
+        rtt_ms: rtt,
+        clock_offset_ms: 0,
+        checked_at_ms,
+    };
+
+    let record = match db.lock() {
+        Ok(conn) => load_discovered_system(&conn, &cmd.system_id).ok().flatten(),
+        Err(_) => None,
+    };
+    let Some(record) = record else {
+        // Unknown (or unstor­able) system id: answer offline without any
+        // outbound traffic.
+        let _ = cmd.reply.send(offline_answer(None));
+        return;
+    };
+
+    // ---- Local fast-path: this daemon hosts the system (Step 2 §4.3.1). ----
+    if record.host_peer_id == identity.peer_id.to_string() {
+        if let Ok(conn) = db.lock() {
+            let _ = touch_discovered_liveness(&conn, &cmd.system_id, true, now_ms);
+        }
+        let _ = galaxy_events.send(GalaxyUiEvent::SystemOnline {
+            system_id: cmd.system_id.clone(),
+        });
+        let _ = cmd.reply.send(ClockProbeAnswer {
+            online: true,
+            host_unix_ms: Some(now_ms),
+            rtt_ms: Some(0),
+            clock_offset_ms: 0,
+            checked_at_ms,
+        });
+        return;
+    }
+
+    // ---- Remote hosting node: pick the leg (direct >= 1.1.0, else 1-hop). ----
+    let target: Option<PeerId> = record.host_peer_id.parse().ok();
+    let Some(target) = target else {
+        let _ = cmd.reply.send(offline_answer(None));
+        return;
+    };
+
+    let mut leg: Option<(PeerId, u8)> = None;
+    if swarm.is_connected(&target)
+        && peer_manager
+            .get(&target)
+            .map(|i| i.supports_galaxy_v1_1())
+            .unwrap_or(false)
+    {
+        // Tier A/B: standing (or on-demand-circuit) connection to the host.
+        leg = Some((target, 0));
+    } else {
+        // Tier C: bounded 1-hop mutual-peer forwarding — prefer favored /
+        // bootstrap relays, then any connected >= 1.1.0 peer.
+        let candidates: Vec<PeerId> = peer_manager
+            .handshaked_peers()
+            .iter()
+            .filter(|info| info.supports_galaxy_v1_1() && info.peer_id != target)
+            .map(|info| info.peer_id)
+            .collect();
+        // Favored peers first (relay preference, Step 2 §4.3 Tier C).
+        let mut preferred: Vec<PeerId> = Vec::new();
+        let mut ordinary: Vec<PeerId> = Vec::new();
+        for peer in candidates {
+            if peer_manager.get(&peer).map(|i| i.is_favored).unwrap_or(false) {
+                preferred.push(peer);
+            } else {
+                ordinary.push(peer);
+            }
+        }
+        // WHY up to 2 relays: redundancy without amplification — each
+        // forwarded probe carries hop_limit 1 (consumed to 0 toward the
+        // target), and the first verified answer wins.
+        for relay in preferred.iter().chain(ordinary.iter()).take(2) {
+            leg = Some((*relay, 1));
+            break;
+        }
+    }
+
+    let Some((via, hop_limit)) = leg else {
+        // No >= 1.1.0 leg exists at all: offline target is normal (#7) —
+        // never an error against any relay.
+        if let Ok(conn) = db.lock() {
+            let _ = touch_discovered_liveness(&conn, &cmd.system_id, false, now_ms);
+        }
+        let _ = galaxy_events.send(GalaxyUiEvent::SystemOffline {
+            system_id: cmd.system_id.clone(),
+        });
+        let _ = cmd.reply.send(offline_answer(None));
+        return;
+    };
+
+    let nonce = rand::RngCore::next_u64(&mut rand::rngs::OsRng);
+    let request = starbitrage::daemon::galaxy::SystemClockProbeRequest {
+        system_id: cmd.system_id.clone(),
+        target_peer_id: record.host_peer_id.clone(),
+        nonce,
+        hop_limit,
+    };
+    let outbound_id = swarm
+        .behaviour_mut()
+        .system_probe
+        .send_request(&via, request);
+    // Register the initiated leg: the Response arm verifies the
+    // attestation, computes the RTT-compensated offset, stamps liveness,
+    // emits clock_sync/system_online, and answers the web reply channel;
+    // the OutboundFailure arm answers offline (#7 — never penalizing the
+    // relay, TC-016-022).
+    pending_probes.pending_initiated.insert(
+        outbound_id,
+        (
+            cmd.system_id.clone(),
+            nonce,
+            now_ms,
+            via,
+            Some(cmd.reply),
+        ),
+    );
+    let _ = (hop_limit, galaxy_events);
+}
+
 /// #16 (TC-016-017/018/022): `/starbitrage/galaxy` event handler —
 /// inbound `SyncCatalog` (paginated, <= MAX_GALAXY_PAGE_SYSTEMS per frame)
-/// and `AnnounceSystem` pushes (verify → upsert → 1-hop forward), with the
+/// and `AnnounceSystem` pushes (verify -> upsert -> 1-hop forward), with the
 /// rate limiter ALWAYS answering the `ResponseChannel` explicitly.
 #[allow(clippy::too_many_arguments)]
 fn handle_galaxy_event(
@@ -5555,9 +5804,7 @@ fn handle_galaxy_event(
     swarm: &mut starbitrage::daemon::transport::SbSwarm,
 ) {
     use libp2p::request_response::{Event as RREvent, Message as RRMessage};
-    use starbitrage::daemon::galaxy::{
-        GalaxyRequest, GalaxyResponse, MAX_GALAXY_PAGE_SYSTEMS,
-    };
+    use starbitrage::daemon::galaxy::{GalaxyRequest, GalaxyResponse, MAX_GALAXY_PAGE_SYSTEMS};
 
     let _ = identity;
     match ev {
@@ -5572,10 +5819,6 @@ fn handle_galaxy_event(
                 },
             ..
         } => {
-            // Issue #79/#93 pattern (TC-016-022): rate-limited galaxy
-            // requests ALWAYS answer the channel — a dropped ResponseChannel
-            // would surface as a self-inflicted InboundFailure and wrongly
-            // blame the remote peer.
             // TC-016-022: galaxy admission on the SEPARATE galaxy bucket —
             // never the shared connection-protocol bucket (see RateLimiter).
             let galaxy_limit = suspicion_reporter.engine().rate_limit(&peer);
@@ -5898,14 +6141,22 @@ fn handle_system_probe_event(
                     .system_probe
                     .send_response(channel, response);
                 let _ = requester;
-            } else if let Some((system_id, nonce, _t0, via_peer)) =
+            } else if let Some((system_id, nonce, t0_ms, via_peer, web_reply)) =
                 pending_probes.pending_initiated.remove(&request_id)
             {
-                match response {
+                // #16 (Chunk 3): INITIATOR leg — a web-triggered (on-demand or
+                // shared periodic) probe we sent has settled.  Verify
+                // zero-trust, compute the RTT-compensated offset, stamp
+                // liveness, emit the UI events, and answer the web channel.
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let answer = match response {
                     SystemProbeResponse::Online(att) => {
-                        // Zero-trust relay (TC-016-020/021 case 5): verify
-                        // the nonce, the host key against the discovered row,
-                        // and the Ed25519 signature under the clock domain.
+                        // Zero-trust relay (TC-016-020/021 case 5): verify the
+                        // nonce, the host key against the discovered row, and
+                        // the Ed25519 signature under the clock domain.
                         let host_pubkey_ok = match db.lock() {
                             Ok(conn) => {
                                 starbitrage::daemon::galaxy::load_discovered_system(
@@ -5922,35 +6173,94 @@ fn handle_system_probe_event(
                         let sig_ok =
                             starbitrage::daemon::galaxy::verify_clock_attestation(&att);
                         if host_pubkey_ok && nonce_ok && sig_ok {
-                            // NOTE: precise t0/t3 bookkeeping is threaded from
-                            // the Chunk 3 initiator (the shared periodic
-                            // clock probe); on a verified attestation we
-                            // only mark the system online here.
+                            // NTP-style offset (Step 2 §4.3.6 / TC-016-019):
+                            // rtt = t3 - t0; offset = host - (t0 + rtt/2);
+                            // rtt > 10 s discards the noisy offset SAMPLE while
+                            // the liveness answer stays online.
+                            let sample = starbitrage::daemon::galaxy::compute_clock_sample(
+                                t0_ms,
+                                now_ms,
+                                att.host_unix_ms,
+                            );
+                            if let Ok(conn) = db.lock() {
+                                let _ = starbitrage::daemon::galaxy::touch_discovered_liveness(
+                                    &conn,
+                                    &system_id,
+                                    true,
+                                    now_ms,
+                                );
+                            }
                             let _ = galaxy_events.send(
                                 starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOnline {
                                     system_id: system_id.clone(),
                                 },
                             );
+                            let _ = galaxy_events.send(
+                                starbitrage::daemon::galaxy::GalaxyUiEvent::ClockSync {
+                                    system_id: system_id.clone(),
+                                    clock_offset_ms: sample.clock_offset_ms,
+                                    offset_sample_valid: sample.offset_sample_valid,
+                                },
+                            );
+                            starbitrage::daemon::web::ClockProbeAnswer {
+                                online: true,
+                                host_unix_ms: Some(att.host_unix_ms),
+                                rtt_ms: Some(sample.rtt_ms.max(0) as u64),
+                                clock_offset_ms: sample.clock_offset_ms,
+                                checked_at_ms: now_ms,
+                            }
                         } else {
                             // Forged attestation through a relay: hard error
                             // against the forwarding peer (TC-016-021 case 5).
                             tracing::warn!(peer = %via_peer, "forged clock attestation — hard error");
                             suspicion_reporter.engine().record_hard_error(&via_peer);
+                            starbitrage::daemon::web::ClockProbeAnswer {
+                                online: false,
+                                host_unix_ms: None,
+                                rtt_ms: None,
+                                clock_offset_ms: 0,
+                                checked_at_ms: now_ms,
+                            }
                         }
                     }
                     SystemProbeResponse::Unreachable { .. } => {
                         // TC-016-022: an offline target routed through a
-                        // HEALTHY relay is normal — mark the system offline,
-                        // NEVER penalize the relay.
+                        // HEALTHY relay is normal (#7) — mark the system
+                        // offline, NEVER penalize the relay.
+                        if let Ok(conn) = db.lock() {
+                            let _ = starbitrage::daemon::galaxy::touch_discovered_liveness(
+                                &conn,
+                                &system_id,
+                                false,
+                                now_ms,
+                            );
+                        }
                         let _ = galaxy_events.send(
                             starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
-                                system_id,
+                                system_id: system_id.clone(),
                             },
                         );
+                        starbitrage::daemon::web::ClockProbeAnswer {
+                            online: false,
+                            host_unix_ms: None,
+                            rtt_ms: None,
+                            clock_offset_ms: 0,
+                            checked_at_ms: now_ms,
+                        }
                     }
                     SystemProbeResponse::RateLimited => {
                         tracing::debug!("probe response rate-limited by target/relay");
+                        starbitrage::daemon::web::ClockProbeAnswer {
+                            online: false,
+                            host_unix_ms: None,
+                            rtt_ms: None,
+                            clock_offset_ms: 0,
+                            checked_at_ms: now_ms,
+                        }
                     }
+                };
+                if let Some(reply) = web_reply {
+                    let _ = reply.send(answer);
                 }
             }
         }
@@ -5976,6 +6286,40 @@ fn handle_system_probe_event(
                     },
                 );
                 let _ = requester;
+            }
+            // #16 (Chunk 3): an INITIATED leg that timed out (offline target
+            // routed via a healthy relay) answers its web channel offline,
+            // stamps liveness offline, and emits system_offline — with ZERO
+            // hard error against the relay (TC-016-022 / #7).
+            if let Some((system_id, _nonce, _t0, _via, web_reply)) =
+                pending_probes.pending_initiated.remove(&request_id)
+            {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                if let Ok(conn) = db.lock() {
+                    let _ = starbitrage::daemon::galaxy::touch_discovered_liveness(
+                        &conn,
+                        &system_id,
+                        false,
+                        now_ms,
+                    );
+                }
+                let _ = galaxy_events.send(
+                    starbitrage::daemon::galaxy::GalaxyUiEvent::SystemOffline {
+                        system_id: system_id.clone(),
+                    },
+                );
+                if let Some(reply) = web_reply {
+                    let _ = reply.send(starbitrage::daemon::web::ClockProbeAnswer {
+                        online: false,
+                        host_unix_ms: None,
+                        rtt_ms: None,
+                        clock_offset_ms: 0,
+                        checked_at_ms: now_ms,
+                    });
+                }
             }
             let _ = peer_manager;
         }

@@ -490,6 +490,24 @@ keepalive_interval_secs = {keepalive_interval}
 idle_close_threshold_secs = {idle_close_threshold}
 
 # ---------------------------------------------------------------------------
+# [web] — Built-in Star System Visualizer (read-only HTTP + WebSocket)
+# ---------------------------------------------------------------------------
+[web]
+
+# Enable the built-in read-only HTTP + WebSocket visualizer server.
+# When false, sbd opens zero HTTP listener sockets. Default: false.
+enabled = false
+
+# TCP socket address (ip:port) to bind when enabled.  Port 0 asks the OS
+# for an ephemeral port. Default: 127.0.0.1:8080.
+listen_addr = "{web_listen_addr}"
+
+# Allowed cross-origin Origin headers for standalone web/ deployments.
+# Empty [] = same-origin only (no Access-Control-Allow-Origin emitted).
+# ["*"] or explicit origins (["https://starbitrage.roguesignal.io"]).
+cors_origins = []
+
+# ---------------------------------------------------------------------------
 # [reputation] — Peer reputation scoring tunables (issue #79)
 # ---------------------------------------------------------------------------
 [reputation]
@@ -571,6 +589,7 @@ diversity_cap = {diversity_cap}
         disproportionate_share_threshold = cfg.network.disproportionate_share_threshold,
         keepalive_interval = cfg.network.keepalive_interval_secs,
         idle_close_threshold = cfg.network.idle_close_threshold_secs,
+        web_listen_addr = cfg.web.listen_addr,
         alpha = cfg.reputation.alpha,
         tenure_tau_secs = cfg.reputation.tenure_tau_secs,
         rtt0_ms = cfg.reputation.rtt0_ms,
@@ -680,6 +699,11 @@ external_addrs = []
 relayed_circuit_idle_secs = 5
 inbound_handshake_timeout_secs = 10
 max_pending_pre_handshake = 32
+
+[web]
+enabled = false
+listen_addr = "127.0.0.1:8080"
+cors_origins = []
 
 [reputation]
 alpha = 0.3
@@ -926,11 +950,13 @@ peer_store_file = "peers.json"
             .parse()
             .expect("created config should be valid TOML");
 
-        // All five sections must be present.
+        // All six sections must be present.
         assert!(doc.get("daemon").is_some(), "[daemon] section missing");
         assert!(doc.get("node").is_some(), "[node] section missing");
         assert!(doc.get("api").is_some(), "[api] section missing");
         assert!(doc.get("network").is_some(), "[network] section missing");
+        // RE-BASELINED for #16 (SE Run #1692 Chunk 3): [web] joins the set.
+        assert!(doc.get("web").is_some(), "[web] section missing");
         assert!(
             doc.get("reputation").is_some(),
             "[reputation] section missing"
@@ -1082,10 +1108,13 @@ peer_store_file = "peers.json"
         // and therefore not serialized / not inserted).  Re-baselined for
         // 0.8.0 (SE run #1636): was 45 (28 network + 17 reputation) before
         // the five new issue #111 network keys.
+        // RE-BASELINED for #16 (SE Run #1692 Chunk 3): 50 -> 53 — the new
+        // [web] section adds its 3 keys to the default document, so a
+        // minimal config now backfills 33 network + 3 web + 17 reputation.
         assert_eq!(
             report.inserted_keys.len(),
-            50,
-            "should insert exactly 50 missing optional keys (33 network + 17 reputation); got: {:?}",
+            53,
+            "should insert exactly 53 missing optional keys (33 network + 3 web + 17 reputation); got: {:?}",
             report.inserted_keys
         );
 
@@ -1180,6 +1209,16 @@ peer_store_file = "peers.json"
         assert!(
             doc["network"].get("max_pending_pre_handshake").is_some(),
             "max_pending_pre_handshake must be backfilled"
+        );
+        // #16 (SE Run #1692 Chunk 3): the three [web] keys backfill too.
+        assert!(doc["web"].get("enabled").is_some(), "web.enabled must be backfilled");
+        assert!(
+            doc["web"].get("listen_addr").is_some(),
+            "web.listen_addr must be backfilled"
+        );
+        assert!(
+            doc["web"].get("cors_origins").is_some(),
+            "web.cors_origins must be backfilled"
         );
     }
 
@@ -1313,6 +1352,11 @@ relayed_circuit_idle_secs = 5
 inbound_handshake_timeout_secs = 10
 max_pending_pre_handshake = 32
 
+[web]
+enabled = false
+listen_addr = "127.0.0.1:8080"
+cors_origins = []
+
 [reputation]
 alpha = 0.3
 tenure_tau_secs = 600.0
@@ -1408,6 +1452,11 @@ external_addrs = []
 relayed_circuit_idle_secs = 5
 inbound_handshake_timeout_secs = 10
 max_pending_pre_handshake = 32
+
+[web]
+enabled = false
+listen_addr = "127.0.0.1:8080"
+cors_origins = []
 
 [reputation]
 alpha = 0.3
@@ -1602,6 +1651,9 @@ diversity_cap = 1
 
         // Derivation: the file already carries every 0.7.1 optional key, so
         // exactly the five new 0.8.0 [network] keys are inserted.
+        // RE-BASELINED for #16 (SE Run #1692 Chunk 3): the new [web]
+        // section joins the default document, so the legacy config now
+        // backfills 5 network + 3 web = 8 keys.
         let mut sorted = report.inserted_keys.clone();
         sorted.sort();
         assert_eq!(
@@ -1612,8 +1664,11 @@ diversity_cap = 1
                 "network.max_pending_pre_handshake".to_string(),
                 "network.max_relay_reservations".to_string(),
                 "network.relayed_circuit_idle_secs".to_string(),
+                "web.cors_origins".to_string(),
+                "web.enabled".to_string(),
+                "web.listen_addr".to_string(),
             ],
-            "exactly the five new 0.8.0 keys must be inserted; got: {:?}",
+            "the five new 0.8.0 keys plus the three [web] keys must be inserted; got: {:?}",
             report.inserted_keys
         );
 
@@ -1670,10 +1725,12 @@ diversity_cap = 1
         // Derivation: 33 network optional keys (28 from 0.7.1 + the five new
         // issue #111 keys) + 17 reputation tunables = 50. budget_mbps and
         // capacity_min_peers are Option::None and are never serialized.
+        // RE-BASELINED for #16 (SE Run #1692 Chunk 3): 50 -> 53 — the
+        // [web] section's 3 keys join the backfill (network stays 33).
         assert_eq!(
             report.inserted_keys.len(),
-            50,
-            "exactly 50 optional keys (33 network + 17 reputation) must be backfilled; got: {:?}",
+            53,
+            "exactly 53 optional keys (33 network + 3 web + 17 reputation) must be backfilled; got: {:?}",
             report.inserted_keys
         );
         let network_inserted = report
@@ -1686,7 +1743,13 @@ diversity_cap = 1
             .iter()
             .filter(|k| k.starts_with("reputation."))
             .count();
+        let web_inserted = report
+            .inserted_keys
+            .iter()
+            .filter(|k| k.starts_with("web."))
+            .count();
         assert_eq!(network_inserted, 33, "33 network keys must be backfilled");
+        assert_eq!(web_inserted, 3, "3 web keys must be backfilled");
         assert_eq!(reputation_inserted, 17, "17 reputation keys must be backfilled");
 
         let content = std::fs::read_to_string(&config_path).expect("read");

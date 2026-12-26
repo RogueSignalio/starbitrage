@@ -62,8 +62,24 @@ anyhow = "1"
 async-trait = "0.1"
 futures = "0.3"
 tempfile = "3"
+# --- Phase #16 (issue #16): read-only HTTP + WebSocket visualizer server ---
+# Minimal feature set (SE Run #1692 Step 2 §1.1): http1/json/query/tokio/ws
+# only — omits axum-macros, form, matched-path, original-uri, tower-log,
+# http2 and multipart; no tower-http / rust-embed (static assets are served
+# via include_bytes! and CORS via an explicit allowlist middleware below).
+# MSRV 1.85 verified (axum 0.8.9 rust-version 1.80; axum-core 0.5.5: 1.78;
+# tokio-tungstenite 0.29: 1.63; tungstenite 0.29: 1.71; tower 0.5.3: 1.64;
+# matchit 0.8.4: 1.66) and pulls only crates already present via the libp2p
+# 0.56 transport stack — zero git dependencies.  No HTTP client crate is
+# introduced (TC-85-016 stays green; axum is server-side only).
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 
 [dev-dependencies]
+# #16 (SE Run #1692 Chunk 3): WS client for the visualizer event tests
+# (TC-016-028).  Same version family axum 0.8's ws feature pulls transitively
+# (tokio-tungstenite 0.29 — already in Cargo.lock); the dev-dep just exposes
+# it to the test targets. MSRV 1.63 < 1.85.
+tokio-tungstenite = "0.29"
 # NOTE (#123 / TC-123-005): the duplicate `tempfile = "3"` entry that sat
 # here was removed. WHY it was redundant: `tempfile` is already a
 # production dependency above (src/daemon/migration.rs and

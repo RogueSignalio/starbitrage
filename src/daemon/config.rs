@@ -62,6 +62,11 @@ pub struct Config {
     pub network: NetworkConfig,
     #[serde(default)]
     pub reputation: ReputationTunables,
+    /// #16 (issue #16 / SE Run #1692): built-in read-only HTTP + WebSocket
+    /// visualizer server.  Opt-in (`enabled = false` by default) so
+    /// multi-node hosts and tests never collide on the bind port.
+    #[serde(default)]
+    pub web: WebConfig,
 }
 
 /// Struct-level `#[serde(default)]` (#119 / TC-112-100 S1A): a PRESENT but
@@ -143,6 +148,85 @@ pub struct NodeConfig {
 pub struct ApiConfig {
     /// Unix socket path — always active.
     pub unix_socket: String,
+}
+
+/// Same S1A rule as the other sections: partial `[web]` tables fall back
+/// per key (TC-016-023/024, issue #16).
+///
+/// WRONG-TYPE VALUES ARE REJECTED (TC-016-024): serde's strict typing is
+/// the gate — `enabled = "true"` (string), `listen_addr = 8080` (integer),
+/// and `cors_origins = "*"` (scalar instead of a TOML array) all fail
+/// deserialization.  No permissive string/int coercions are added.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Enable the built-in read-only HTTP + WebSocket visualizer server.
+    /// Default: false (opt-in so multi-node hosts and the test suite never
+    /// collide on ports).
+    pub enabled: bool,
+    /// TCP socket address (`ip:port`) to bind when `enabled = true`.
+    /// Default: "127.0.0.1:8080".  Port 0 is valid (OS-assigned ephemeral;
+    /// required by the visualizer tests).
+    pub listen_addr: String,
+    /// Allowed cross-origin `Origin` header values for standalone `web/`
+    /// deployments.  Empty `[]` = same-origin only (no
+    /// `Access-Control-Allow-Origin` header emitted).  `["*"]` or explicit
+    /// origins (`["https://starbitrage.roguesignal.io"]`) supported.
+    pub cors_origins: Vec<String>,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        WebConfig {
+            enabled: false,
+            listen_addr: "127.0.0.1:8080".to_string(),
+            cors_origins: Vec::new(),
+        }
+    }
+}
+
+impl WebConfig {
+    /// Parse `listen_addr` into a `SocketAddr`.
+    ///
+    /// Port 0 is allowed (OS-assigned ephemeral port) — required by the
+    /// visualizer test suite; only malformed/empty strings are rejected.
+    pub fn parse_listen_addr(&self) -> anyhow::Result<std::net::SocketAddr> {
+        self.listen_addr
+            .parse()
+            .with_context(|| format!("invalid web.listen_addr '{}': expected ip:port", self.listen_addr))
+    }
+
+    /// Validate the CORS allowlist entries: `"*"` or `http(s)://` origins
+    /// with a host, no trailing slash, and no empty strings (TC-016-024).
+    pub fn validate_cors_origins(&self) -> anyhow::Result<()> {
+        for origin in &self.cors_origins {
+            if origin == "*" {
+                continue;
+            }
+            let bad = |detail: &str| -> anyhow::Error {
+                anyhow::anyhow!("invalid web.cors_origins entry '{origin}': {detail}")
+            };
+            if origin.trim().is_empty() {
+                return Err(bad("must not be empty"));
+            }
+            if origin.ends_with('/') {
+                return Err(bad("must not end with a trailing slash"));
+            }
+            // WHY a manual scheme probe instead of `url::Url`: no url crate
+            // dependency exists in this workspace, and the rule is a narrow
+            // prefix + host check, not full URL validation.
+            let (scheme, rest) = origin
+                .split_once("://")
+                .ok_or_else(|| bad("must be an http:// or https:// origin (or \"*\")"))?;
+            if scheme != "http" && scheme != "https" {
+                return Err(bad("scheme must be http or https"));
+            }
+            if rest.trim().is_empty() {
+                return Err(bad("must carry a host"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Same S1A rule as DaemonConfig: partial `[network]` tables fall back
@@ -462,6 +546,7 @@ impl Default for Config {
             api: ApiConfig::default(),
             network: NetworkConfig::default(),
             reputation: ReputationTunables::default(),
+            web: WebConfig::default(),
         }
     }
 }
@@ -756,6 +841,14 @@ impl Config {
         for entry in &self.network.external_addrs {
             validate_external_addr(entry)?;
         }
+        // ---- #16 [web] keys (SE Run #1692 Chunk 3, TC-016-024) ----
+        // listen_addr must parse as ip:port (port 0 allowed for
+        // OS-assigned test ports) and cors_origins entries must be "*"
+        // or concrete http(s) origins without a trailing slash.
+        self.web.parse_listen_addr().context("web.listen_addr")?;
+        self.web
+            .validate_cors_origins()
+            .context("web.cors_origins")?;
         self.reputation.validate().context("reputation tunables")?;
         Ok(())
     }

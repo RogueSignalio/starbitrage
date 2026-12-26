@@ -1,0 +1,30 @@
+/* Starbitrage — Star System Visualizer styles (scaffold).
+   The full Deep-Space Observatory design system lands with issue #16
+   Chunk 4 (DESIGN.md tokens: #0305050a void, #f0f2fa starlight,
+   ui-monospace telemetry). Placeholder presentational shell only. */
+
+:root {
+  --sb-void: #03050a;
+  --sb-starlight: #f0f2fa;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--sb-void);
+  color: var(--sb-starlight);
+  font-family: ui-monospace, "JetBrains Mono", "Geist Mono", SFMono-Regular,
+    monospace;
+}
+
+#app {
+  display: flex;
+  min-height: 100vh;
+  align-items: center;
+  justify-content: center;
+}
+
+canvas {
+  max-width: 100%;
+}
