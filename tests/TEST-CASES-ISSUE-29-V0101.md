@@ -566,11 +566,11 @@
 ## Section 5 — `nova-staging` Step 7 Live Multi-Node E2E Specification & Script (`TC-V0101-E2E-01`..`TC-V0101-E2E-06`)
 
 ### Execution & Delivery Protocol (Mandatory)
-Deliver and execute `/tmp/verify-v0101-se1715.sh` on `nova-staging` using `scp` + `ssh -n` — **NEVER** `ssh -n ... <<EOF` (because `-n` attaches `/dev/null` to stdin and silently exits `0` without running commands!):
+Deliver and execute `~/verify-v0101-se1715.sh` on `nova-staging` using `scp` + `ssh -n` (avoiding same-host `/tmp` file ownership collisions between `nova` and `nova-staging`) — **NEVER** `ssh -n ... <<EOF` (because `-n` attaches `/dev/null` to stdin and silently exits `0` without running commands!):
 
 ```bash
-scp /tmp/verify-v0101-se1715.sh nova-staging@localhost:/tmp/verify-v0101-se1715.sh
-ssh -n nova-staging@localhost 'chmod 700 /tmp/verify-v0101-se1715.sh && /tmp/verify-v0101-se1715.sh'
+scp /tmp/verify-v0101-se1715.sh nova-staging@localhost:~/verify-v0101-se1715.sh
+ssh -n nova-staging@localhost 'chmod +x ~/verify-v0101-se1715.sh && ~/verify-v0101-se1715.sh && rm -f ~/verify-v0101-se1715.sh'
 ```
 
 ### Live Staging Test Case Matrix
@@ -580,13 +580,13 @@ ssh -n nova-staging@localhost 'chmod 700 /tmp/verify-v0101-se1715.sh && /tmp/ver
 - Verifies `GET /`, `/index.html`, `/galaxy`, `/galaxy.html`, `/landing.js`, `/app.js`, `/math.js`, `/styles.css`, and `/favicon.svg` return `200 OK`, HTML routes carry `Cache-Control: no-cache`, `/` serves the landing page (`landing-body` + `/landing.js`), `/galaxy` serves the visualizer (`orrery` + `/app.js`), and `POST /galaxy` returns `405 Method Not Allowed`.
 
 #### TC-V0101-E2E-02 — `#32` Local Commit Immediately Reports `online: true` Before Any `/clock` Probe
-- Starts a lightweight entropy-provider peer **Node P** (`node_type = "fallow"`, `web.enabled = false`, bootstrapping to Node A) and waits for Node A's `Connected Peers >= 1` so P2P `genesis.generate` has a live entropy provider while **Node B** remains completely stopped.
+- Starts a lightweight outbound-only entropy-provider peer **Node P** (`node_type = "fallow"`, `web.enabled = false`, `listen_addrs = []`, `relay_enabled = false`, `bootstrap_nodes` + `favored_peers` pointing to Node A — preventing any `#111` dial-back probe-socket race, `RogueSignalio/starbitrage#34`) and waits for Node A's `Connected Peers >= 1` plus a `2s` settle window so P2P `genesis.generate` has a live entropy provider while **Node B** remains completely stopped.
 - On Node A (`node_type = "fallow"` so roll #1 commits deterministically without requiring a habitable homeworld), executes `sb system generate --wait` and `sb system keep <id> --name VegaPrime`.
 - Immediately queries Node A `GET /api/v1/galaxy` and `GET /api/v1/systems/<id>` with zero `/clock` calls; asserts `online === true` and `liveness.probed === true`. Also captures non-empty `sb --socket <SOCK_A> system list` output while Node A is running for `TC-V0101-E2E-06`, then stops Node P cleanly before starting Node B.
 
 #### TC-V0101-E2E-03 — `#30` Delayed 2-Node `SyncCatalog` Catch-Up (`>= 2s` Post-Commit)
 - Waits `3s` (`>= 2s`) AFTER Node A commits `VegaPrime` so Node B's `first_discovered_at` is guaranteed strictly greater than `created_at`.
-- Starts Node B configured with `bootstrap_nodes = ["/ip4/127.0.0.1/tcp/<PORT_A>/p2p/<PEER_A>"]`.
+- Starts outbound-only Node B (`listen_addrs = []`, `relay_enabled = false`, `bootstrap_nodes` + `favored_peers = ["/ip4/127.0.0.1/tcp/<PORT_A>/p2p/<PEER_A>"]`).
 - Polls Node B `GET /api/v1/galaxy` until `VegaPrime` arrives via `SyncCatalog` and asserts **0** `"rejecting galaxy announcement"` warnings across Node A, Node P, and Node B logs.
 
 #### TC-V0101-E2E-04 — `#33` Unprobed Remote System Enters and Stays `online: null` Across `3s` Idle Window
@@ -602,14 +602,14 @@ ssh -n nova-staging@localhost 'chmod 700 /tmp/verify-v0101-se1715.sh && /tmp/ver
 - Verifies all 4 live CLI outputs: captured non-empty `Node A` `sb system list` (`sb/src/main.rs:713` — asserts `"VegaPrime"` and `"sb system show"`), empty `Node B` `sb system list` (`"No systems found."`), empty `Node B` `sb system candidates` (`"sb system generate"`), and `sb system add LegacyCheck` (exit code `1`, stderr contains `"sb system add"` and `"sb system generate"`).
 - Asserts zero legacy pre-0.9 `tw` CLI subcommand hints (`system|node|init`) appear across any of the four stdout/stderr captures.
 
-### Standalone Verification Script (`/tmp/verify-v0101-se1715.sh`)
+### Standalone Verification Script (`~/verify-v0101-se1715.sh`)
 
 ```bash
 #!/usr/bin/env bash
 # Starbitrage v0.10.1 (SE Run #1715) — Live Multi-Node Staging Verification
 # Covers TC-V0101-E2E-01 .. TC-V0101-E2E-06 on nova-staging.
-# Deliver via: scp /tmp/verify-v0101-se1715.sh nova-staging@localhost:/tmp/verify-v0101-se1715.sh
-# Execute via: ssh -n nova-staging@localhost 'chmod 700 /tmp/verify-v0101-se1715.sh && /tmp/verify-v0101-se1715.sh'
+# Deliver via: scp /tmp/verify-v0101-se1715.sh nova-staging@localhost:~/verify-v0101-se1715.sh
+# Execute via: ssh -n nova-staging@localhost 'chmod +x ~/verify-v0101-se1715.sh && ~/verify-v0101-se1715.sh && rm -f ~/verify-v0101-se1715.sh'
 set -euo pipefail
 
 SBD_BIN="${SBD_BIN:-$(command -v sbd || echo "$HOME/.local/bin/sbd")}"
@@ -662,12 +662,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-read -r P2P_A WEB_A P2P_B WEB_B P2P_P <<EOF
+read -r P2P_A WEB_A WEB_B <<EOF
 $(python3 - <<'PY'
 import socket
 socks = []
 ports = []
-for _ in range(5):
+for _ in range(3):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
     ports.append(str(s.getsockname()[1]))
@@ -796,8 +796,10 @@ node_type = "fallow"
 unix_socket = "$SOCK_P"
 
 [network]
-listen_addrs = ["/ip4/127.0.0.1/tcp/$P2P_P"]
+listen_addrs = []
+relay_enabled = false
 bootstrap_nodes = ["/ip4/127.0.0.1/tcp/$P2P_A/p2p/$NODE_A_PEER_ID"]
+favored_peers = ["/ip4/127.0.0.1/tcp/$P2P_A/p2p/$NODE_A_PEER_ID"]
 max_peers = 32
 peer_store_file = "peers.json"
 
@@ -809,6 +811,7 @@ EOF
 (cd "$EMPTY_CWD" && exec "$SBD_BIN" --config "$CONF_P" >"$DIR_P/sbd.log" 2>&1) &
 PID_P=$!
 wait_peer_connected "$SOCK_A"
+sleep 2
 
 "$SB_BIN" --socket "$SOCK_A" system generate --wait >/dev/null
 CAND_ID="$("$SB_BIN" --socket "$SOCK_A" system candidates | awk '/^[0-9]+/ {print $1; exit}')"
@@ -868,8 +871,10 @@ node_type = "fallow"
 unix_socket = "$SOCK_B"
 
 [network]
-listen_addrs = ["/ip4/127.0.0.1/tcp/$P2P_B"]
+listen_addrs = []
+relay_enabled = false
 bootstrap_nodes = ["/ip4/127.0.0.1/tcp/$P2P_A/p2p/$NODE_A_PEER_ID"]
+favored_peers = ["/ip4/127.0.0.1/tcp/$P2P_A/p2p/$NODE_A_PEER_ID"]
 max_peers = 32
 peer_store_file = "peers.json"
 
