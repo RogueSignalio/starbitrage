@@ -75,8 +75,8 @@ The repository uses Git `object-format=sha256`, which Git < 2.42 cannot
 clone.  Install from the release tarball instead — no Git required:
 
 ```bash
-curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz | tar -xz
-cd starbitrage-0.10.0
+curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.1.tar.gz | tar -xz
+cd starbitrage-0.10.1
 ./install.sh -y
 ```
 
@@ -153,6 +153,16 @@ origin and load the UI with `?backend=https://<daemon-host>` (only
     in `[network]` so Circuit Relay v2 reservations advertise a dialable
     external address.
 
+    **Upgrading to `0.10.1` (from `0.10.0`):** a wire-compatible patch
+      release — `PROTOCOL_VERSION` stays `1.1.0` (`MIN_PROTOCOL_VERSION`
+      `1.0.0`). SQLite performs an additive `v7 → v8` migration on the
+      `discovered_systems` catalog (preserving signed `SyncCatalog` payload
+      fields and adding the liveness probe timestamp, with an automatic
+      pre-migration online backup), the daemon re-announces local systems
+      with self-healed signatures on first start, and existing `peers.json`,
+      encrypted `node_keyfile.json`, `config.toml`, and database files load
+      unchanged. `./install.sh` upgrades in place without touching user
+      data.
     **Upgrading to `0.10.0` (from `0.9.x` or `0.8.0`):**
     - **From `0.9.x` (`0.9.0`–`0.9.2`):** `0.10.0` is wire-compatible with
       `0.9.x` — `PROTOCOL_VERSION` minor-bumps from `1.0.0` to `1.1.0` (adding
@@ -174,7 +184,7 @@ origin and load the UI with `?backend=https://<daemon-host>` (only
       `node_keyfile.json` files load unchanged and preserve existing `PeerId`s),
       multi-IP/DNS relay circuit matching was hardened (#116), and
       `198.18.0.0/15` is filtered as private (`AddrScope::Private`, #113). Note
-      that `v0.9.0+` (including `v0.10.0`) recognizes `STARBITRAGE_*` environment variables
+      that `v0.9.0+` (including `v0.10.1`) recognizes `STARBITRAGE_*` environment variables
       exclusively (no deprecated legacy shims) and `./install.sh` performs no
       automatic pre-`0.9.0` directory or service migration.
 

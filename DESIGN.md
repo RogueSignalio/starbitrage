@@ -7,6 +7,30 @@ sky. Pure cosmic void canvas, spectral starlight, tracked uppercase stencil
 HUD labels, crisp monospace telemetry, hairline glass panels. Zero clutter,
 full-viewport canvas immersion, every pixel reporting an observation.
 
+## Surfaces: Landing Page (`/`) & Galactic Map (`/galaxy`)
+
+The observatory ships two embedded surfaces, both served from the packaged
+crate with zero runtime filesystem reads and `Cache-Control: no-cache`:
+
+- **`GET /` — the Deep-Space Observatory landing page** (`web/index.html` +
+  `web/landing.js`): a scrollable `min-height: 100dvh` shell (`overflow-x:
+  hidden; overflow-y: auto`, unlike the locked visualizer body) with
+  OpenGraph metadata and semantic landmarks. Hero with the `STARBITRAGE`
+  stencil display header and decentralized tagline, a live status pill fed by
+  `GET /api/v1/meta` (`● LIVE GALAXY · <N> CHARTED SYSTEMS · v<version>`,
+  degrading gracefully to `● DEEP-SPACE OBSERVATORY · DECENTRALIZED GALAXY`
+  when unreachable), three `.glass-card` observatory pillars (Multi-Peer
+  Genesis Ceremonies, Living Keplerian Universe, Sovereign Player Nodes),
+  and a copyable release-tarball quick-start strip with an `aria-live`
+  confirmation. Primary CTAs (`Explore the Galactic Map` → `/galaxy`,
+  `GitHub Repository`) keep `>= 44px` hit targets, and `?backend=<origin>`
+  portability survives every hop between the two surfaces.
+- **`GET /galaxy` — the 4-tier visualizer** (`web/galaxy.html`): the full
+  instrument on its own route (alias `/galaxy.html`), with `#system=` deep
+  links (`#system=<32-hex>[&planet=<idx>][&sub=<idx>][&leaf=star|planet]`),
+  cold-boot restoration, and graceful fallback to the deepest valid
+  ancestor tier on unknown or out-of-range hashes.
+
 ## Visual Theme & Atmosphere
 
 - **Mood:** quiet, precise, awestruck. A planetarium that respects data.
@@ -56,16 +80,31 @@ Every star renders in its class color, galaxy-wide and in every tier:
 - Arc geometry: quadratic Bézier from each provider star's `(x, y)` to the
   newborn star, bowed perpendicular to the chord; ease-in/out over ~2.5 s.
 
-### Offline space-time anomaly (`#7` / `AC7`)
+### 3-state epistemic liveness (`#32` / `#33` / `AC7`)
 
-Offline systems render on the galaxy with a desaturated `--sb-anomaly`
-(`#6e7688`, 55% luminance) halo, and inside their tiers under a translucent
-desaturated vignette + the HUD banner:
+Liveness is evidence, not assumption. `online` is a 3-state value:
+`true` (probed or locally hosted — known online), `false` (probed and
+offline), `null` (never probed — unknown). Strict epistemic separation,
+never conflated:
+
+| `online` | Galaxy halo | Tooltip `TELEMETRY` label |
+|---|---|---|
+| `true` | normal spectral-class palette | `LOCKED` |
+| `null` | normal spectral-class palette — **never dimmed** | `UNPROBED` |
+| `false` | desaturated `--sb-anomaly` (`#6e7688`, 55% luminance) halo | `OFFLINE (ANOMALY)` |
+
+Only `online: false` takes the anomaly treatment: inside its tiers a
+translucent desaturated vignette + the HUD banner:
 
 > `TEMPORAL TELEMETRY OFFLINE — ORBITAL EPHEMERIS EXTRAPOLATED FROM GENOME`
 
-Orbital motion NEVER freezes — deterministic Keplerian motion continues
-smoothly from the genome; the overlay clears live on `system_online`.
+Probes are strictly on-demand (system entry + the coalesced
+`systems/{id}/clock` endpoint + a per-watch periodic probe while a client
+observes one system) — the observatory never sweeps the galaxy in the
+background. While a probe is in flight the anomaly overlay stays hidden
+(no false-offline flash). Orbital motion NEVER freezes — deterministic
+Keplerian motion continues smoothly from the genome; the overlay clears
+live on `system_online`.
 
 ## Typography Rules
 
@@ -97,6 +136,31 @@ smoothly from the genome; the overlay clears live on `system_online`.
 - **Tier transitions** are the depth model: each zoom-in step is a
   continuous 350 ms eased camera flight, never a cut.
 
+## Unified Camera & Input Model (Tiers 0–2)
+
+One camera transform (`cx`, `cy`, zoom, per-tier bounds) drives every tier —
+no tier hardcodes the viewport center:
+
+- **Pan:** primary-button mouse drag or single-finger touch drag (a `>= 6px`
+  threshold separates a pan from a click on desktop, `> 10px` cancels a
+  touch long-press).
+- **Focal-point zoom:** wheel zoom anchors on the cursor; pinch-zoom
+  anchors on the live two-finger midpoint (`+`/`−` buttons anchor on the
+  viewport center); the world coordinate under the focal point stays
+  stationary through the zoom.
+- **Clamped bounds:** Tier 0 `zoom ∈ [0.2, 40.0]` (with the `3D`/`2D`
+  galactic-plane tilt toggle), Tier 1 `[0.35, 10.0]` (mobile-fit base scale
+  keeps the outer 10 AU orbit inside a 375 px stage), Tier 2 `[0.4, 8.0]`.
+  `⟲` resets pan and zoom to the tier fit; `0` is the keyboard equivalent.
+- **Modality parity:** desktop shows hover tooltips; touch gets short-tap
+  drill-down (`< 12px` drift), a `420 ms` stationary long-press tooltip
+  (clamped inside `8px` viewport margins, cancelled by pan or a second
+  finger), `>= 22px` touch hit halos, zero-jump `2 -> 1` finger-lift
+  re-anchoring, `pointercancel` recovery, and `contextmenu` suppression on
+  the canvas. Keyboard: `+`/`-`/`0`/arrows pan & zoom, `Esc` dismisses the
+  tooltip or filter drawer first, then unwinds a tier — all suppressed
+  while typing in an input.
+
 ## Layout: the 4-tier HUD stack
 
 | Tier | View | Chrome |
@@ -110,13 +174,30 @@ Upward navigation: `Esc`, Back button, zoom-out past the threshold, or any
 breadcrumb hop — each unwinds exactly the parent tier stack; reaching
 `Tier 0` releases the watched system.
 
-## Responsive Behavior
+## Responsive Behavior — single-owner anti-collision HUD
 
-- Full-viewport canvas at every breakpoint; panels overlay rather than
-  stack. Below 720 px the survey card docks full-width bottom sheet; the
-  event log collapses to a 28 px header strip.
+- Full-viewport canvas at every breakpoint; the HUD owns exactly two edges
+  and never collides with itself, verified at `375x812`, `768x1024`, and
+  `1440x900`:
+  - **Top edge (`#hud-header`, fixed, flex):** home button `⌂` (`40x40px`
+    min hit box), the ellipsized breadcrumb (`flex: 1; min-width: 0`), and
+    the Tier-0 search + spectral filter — inline above `720px`, collapsed
+    into a `>= 40x40px` `⌕ FILTER` toggle opening a `#filter-drawer` below
+    the header on smaller viewports.
+  - **Bottom edge (`#hud-bottom`, fixed, flex):** the event log collapses to
+    a compact `● LIVE · LOG` status pill (`<= 720px`, expanding upward to
+    `34dvh`) beside the back + camera cluster (`◀ BACK`, `−`, `+`, `⟲`,
+    `3D/2D`), every control `>= 40x40px` (44px on desktop) — a zero-collision
+    width budget even at 375px. The offline `#anomaly-banner` docks below
+    the header, wrapping instead of overflowing the viewport.
+  - **Tier-3 survey sheet:** on `<= 720px` the survey card docks as a
+    `45dvh` bottom sheet (`left: 8px; right: 8px`, sticky header with a
+    close button) above the bottom dock, and the leaf close-up centers in
+    the unobstructed upper stage (`cy = H() * 0.28`).
 - High-DPI: canvas backing store scales by `devicePixelRatio`; all
-  telemetry rendered in CSS pixels.
+  telemetry rendered in CSS pixels. The canvas locks
+  `touch-action: none` with overscroll containment so page gestures never
+  fight the camera.
 
 ## Do's & Don'ts
 

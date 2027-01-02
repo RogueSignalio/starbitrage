@@ -2,9 +2,9 @@
 
 *Internal architecture and design of the Starbitrage P2P daemon.*
 
-**Version:** 0.10.0 (Star System Visualizer [Issue #16] + 0.9.2 Clean-Slate Public Cutover [Issues #120, #128] + Phase 4–5 + v0.9.1 Polish [Issues #108, #118, #122, #123, #124, #125, #126] + Issue #112 Starbitrage rebrand & unified 1.0.0 `/starbitrage/*` wire suite + Issue #119 data-dir PID default & S1A partial-section defaults + Issue #113 RFC 2544 `198.18.0.0/15` private filtering + Issue #116 multi-IP/DNS relay circuit matching + Issue #117 outbound direct reachability + Issues #111, #102, #110)
+**Version:** 0.10.1 (Landing Page, Mobile Observatory & Sync-Trust Patch [Issues #29, #30, #31, #32, #33] + Star System Visualizer [Issue #16] + 0.9.2 Clean-Slate Public Cutover [Issues #120, #128] + Phase 4–5 + v0.9.1 Polish [Issues #108, #118, #122, #123, #124, #125, #126] + Issue #112 Starbitrage rebrand & unified 1.0.0 `/starbitrage/*` wire suite + Issue #119 data-dir PID default & S1A partial-section defaults + Issue #113 RFC 2544 `198.18.0.0/15` private filtering + Issue #116 multi-IP/DNS relay circuit matching + Issue #117 outbound direct reachability + Issues #111, #102, #110)
 **Status:** Implemented
-**Protocol:** `1.1.0` (unified wire suite over versionless `/starbitrage/*` streams, minor-bumped at v0.10.0 with `/starbitrage/galaxy` + `/starbitrage/system` [issue #16]; `MIN_PROTOCOL_VERSION` stays `1.0.0` so v0.9.2 peers remain compatible — see §2.7 and §5.7; `UPGRADE_REQUIRED` rejection for pre-0.9.0 peers)
+**Protocol:** `1.1.0` (unified wire suite over versionless `/starbitrage/*` streams, minor-bumped at v0.10.0 with `/starbitrage/galaxy` + `/starbitrage/system` [issue #16]; unchanged at v0.10.1 [issues #29–#33 are a wire-compatible patch]; `MIN_PROTOCOL_VERSION` stays `1.0.0` so v0.9.2 peers remain compatible — see §2.7 and §5.7; `UPGRADE_REQUIRED` rejection for pre-0.9.0 peers)
 
 ---
 
@@ -28,7 +28,7 @@ The network stack is built on `libp2p`:
 - **Security**: **Noise (XX handshake)** for end-to-end encryption.
 - **Multiplexing**: **Yamux** for efficient stream multiplexing over a single connection.
 - **Protocols** (`SbBehaviour`, wrapped in a private `#[allow(unreachable_code)] mod behaviour` and re-exported as `SbBehaviour` / `SbBehaviourEvent` for zero-warning compilation under `rustc >= 1.100`, issue #107):
-    - **Identify** (`/starbitrage/identify`): Announces the agent version (`starbitrage/0.10.0`, no bootstrap suffix) and listen addresses to peers. Configured with `.with_cache_size(0)` and `.with_push_listen_addr_updates(true)` (issue #111 / #100 root-cause fix) so `libp2p-identify`'s default 100-peer internal cache cannot feed unfiltered loopback or Docker bridge IPs directly into `Swarm::dial`.
+    - **Identify** (`/starbitrage/identify`): Announces the agent version (`starbitrage/0.10.1`, no bootstrap suffix) and listen addresses to peers. Configured with `.with_cache_size(0)` and `.with_push_listen_addr_updates(true)` (issue #111 / #100 root-cause fix) so `libp2p-identify`'s default 100-peer internal cache cannot feed unfiltered loopback or Docker bridge IPs directly into `Swarm::dial`.
     - **Kademlia (DHT)** (`/starbitrage/kad`): Manages peer discovery and routing. Custom versionless protocol identifier isolates the Starbitrage DHT from the public IPFS DHT. In-memory store. Mode is configured via `[network] kad_mode`: `"auto"` (default), `"server"`, or `"client"`. Under `KadMode::Auto`, `sbd` pins Kademlia to `kad::Mode::Client` at construction and promotes to `kad::Mode::Server` **only** when a non-relayed external address is confirmed (`maybe_promote_kad_server`) — `/p2p-circuit` external addresses and `RelayOnly` peers are strictly excluded from Kademlia routing tables and never trigger DHT server promotion (issue #111).
     - **DHT Refresh**: Periodic random-walk queries keep the routing table healthy. Configurable via `dht_refresh_interval_secs` (default: 300 s). Publicly reachable stable nodes such as Galactic Center typically set this to 60 s in their config.
     - **Handshake** (`/starbitrage/handshake`, Unified Wire Protocol `1.1.0`, floor `1.0.0`): Version and reachability negotiation request/response. See §2.7.
@@ -192,14 +192,14 @@ The migration report (list of inserted key paths) is logged at `INFO` level.
 // Request
 { "jsonrpc": "2.0", "id": 1, "method": "node.status", "params": {} }
 
-// Response (0.10.0 / Issues #16, #111, #102, #112, #116: unified protocol 1.1.0, floor 1.0.0;
+// Response (0.10.1 / Issues #16, #111, #102, #112, #116: unified protocol 1.1.0, floor 1.0.0;
 // active_relay_addrs maintains exact parity with relay_reservations across multi-IP/DNS relays)
 {
   "jsonrpc": "2.0", "id": 1,
   "result": {
     "peer_id": "12D3KooW...",
     "peer_count": 3,
-    "version": "0.10.0",
+    "version": "0.10.1",
     "protocol_version": "1.1.0",
     "nat_status": "Private",             // "unknown" | "Public(<addr>)" | "Private"
     "reachability": "outbound-only",     // "unknown" | "direct" | "hole-punched" | "outbound-only"
@@ -250,7 +250,7 @@ The migration report (list of inserted key paths) is logged at `INFO` level.
 **`sb node status`** — CLI command (Issues #47, #111, #102, #112). Calls `node.status` and renders all versioned fields (with safe default fallbacks if fields are omitted):
 ```
 Peer ID:            12D3KooW...
-Version:            0.10.0
+Version:            0.10.1
 Protocol:           1.1.0
 Reachability:       outbound-only
 NAT Status:         Private
@@ -414,7 +414,7 @@ After any successful handshake completion, the completing node sends a **signed*
 {
   "peer_id": "12D3KooW...",
   "node_type": "homestar",
-  "software_version": "0.10.0",
+  "software_version": "0.10.1",
   "listen_addrs": ["/ip4/203.0.113.10/tcp/4001/p2p/12D3KooW.../p2p-circuit/p2p/12D3KooW..."]
 }
 ```
@@ -465,18 +465,20 @@ pid_file = "sbd.pid"  # resolved relative to data_dir ({data_dir}/sbd.pid); "" d
 
 ---
 
-## 2.10 Built-In Star System Visualizer & Galaxy Map (`src/daemon/web.rs`, `src/daemon/galaxy.rs`, Issue #16)
+## 2.10 Built-In Observatory: Landing Page, Star System Visualizer & Galaxy Map (`src/daemon/web.rs`, `src/daemon/galaxy.rs`, Issues #16, #29, #30, #32, #33)
 
-Added in `v0.10.0`, `sbd` ships an opt-in, strictly read-only `axum 0.8` HTTP + WebSocket observatory server (disabled by default via `[web] enabled = false`; enabled via config or `--web` / `--web-listen <ADDR:PORT>`):
+Added in `v0.10.0` (issue #16) and extended in `v0.10.1` (issues #29, #32, #33), `sbd` ships an opt-in, strictly read-only `axum 0.8` HTTP + WebSocket observatory server (disabled by default via `[web] enabled = false`; enabled via config or `--web` / `--web-listen <ADDR:PORT>`):
 
-- **Embedded zero-bundler UI:** Serves `web/{index.html,styles.css,math.js,app.js,favicon.svg}` via `include_bytes!` (implementing the Deep-Space Observatory design system in `DESIGN.md`). `web/math.js` mirrors `src/physics/orbits.rs` (`f64` Kepler solver parity `< 1e-9` under `node`).
-- **Read-only HTTP + WS surface (`GET` only; mutations return `405`):**
-  - `GET /` (plus static assets `/styles.css`, `/app.js`, `/math.js`, `/favicon.svg`, `/assets/{file}`)
+- **Embedded zero-bundler UI:** Serves `web/{index.html,galaxy.html,landing.js,styles.css,math.js,app.js,favicon.svg}` via `include_bytes!` (implementing the Deep-Space Observatory design system in `DESIGN.md`; `v0.10.1` splits the surface into the `/` landing page and the dedicated `/galaxy` visualizer route). `web/math.js` mirrors `src/physics/orbits.rs` (`f64` Kepler solver parity `< 1e-9` under `node`).
+- **Read-only HTTP + WS surface (`GET` only; mutations return `405`; all HTML routes carry `Cache-Control: no-cache`):**
+  - `GET /` / `GET /index.html` — the Deep-Space Observatory landing page (`web/landing.js` controller: live status pill, observatory pillars, copyable quick-start strip)
+  - `GET /galaxy` / `GET /galaxy.html` — the 4-tier Star System Visualizer on its own route, with `#system=<32-hex>[&planet=<idx>][&sub=<idx>][&leaf=star|planet]` shareable deep links and mobile-first camera/touch HUD
+  - Static assets `/landing.js`, `/styles.css`, `/app.js`, `/math.js`, `/favicon.svg`, `/assets/{file}`
   - `GET /api/v1/meta` — daemon version and galaxy shape constants
-  - `GET /api/v1/galaxy` — `{ server_unix_ms, systems: [...] }` galaxy catalog projection
-  - `GET /api/v1/systems/{system_id}` — strict 32-hex system lookup
-  - `GET /api/v1/systems/{system_id}/clock` — on-demand signed clock & liveness probe routed over `/starbitrage/system` via `ClockProbeCmd` (5 s per-system coalescing window)
-  - `GET /ws/v1/events` — WebSocket event stream (`welcome` frame, coalesced `watch_system` subscriptions with shared 30 s periodic probes, 16 KiB inbound frame cap, `genesis_ceremony` / `system_online` / `system_offline` / `clock_sync` events)
+  - `GET /api/v1/galaxy` — `{ server_unix_ms, systems: [...] }` galaxy catalog projection; `v0.10.1` makes each row's `online` a 3-state value: `true` (probed/local, known online), `false` (probed offline), or an explicit JSON `null` (never probed — never conflated with offline)
+  - `GET /api/v1/systems/{system_id}` — strict 32-hex system lookup; `v0.10.1` adds the `liveness` object (`online`, `probed`, `last_seen_online_at`, `last_probed_at`) and reads `genesis_lineage.created_at` from the signed `origin_created_at` (schema `v8`)
+  - `GET /api/v1/systems/{system_id}/clock` — on-demand signed clock & liveness probe routed over `/starbitrage/system` via `ClockProbeCmd` (5 s per-system single-flight coalescing window; always `200 OK` — a stalled probe synthesizes `online: false`, never a `504`)
+  - `GET /ws/v1/events` — WebSocket event stream (`welcome` frame, coalesced `watch_system` subscriptions with refcounted shared 30 s periodic probes — `v0.10.1` probes exactly the one watched system, zero background galaxy sweeps — 16 KiB inbound frame cap, `genesis_ceremony` / `system_online` / `system_offline` / `clock_sync` events; `v0.10.1` suppresses `genesis_ceremony` beams on bulk `SyncCatalog` catch-up and startup local sync while live gossip and `genesis.keep` still fire them)
 - **Security & CORS boundary:** Zero access to `NodeIdentity` secrets, the keystore, or admin RPCs. `PeerId`s, IP multiaddrs, relay counts, and peer-capacity metrics are never serialized in any `/api/v1/*` or `/ws/v1/events` payload. `OPTIONS` preflight routes are registered only when `[web] cors_origins` is non-empty.
 - **Standalone `web/` portability:** When hosted on another origin, configure `[web] cors_origins` and open the UI with `?backend=https://<daemon-host>` (`http`/`https` schemes only; anything else falls back to same-origin).
 
@@ -486,10 +488,10 @@ Added in `v0.10.0`, `sbd` ships an opt-in, strictly read-only `axum 0.8` HTTP + 
 
 1.  **`--init-config` fast path / Config load**: If `--init-config` is passed, validate and atomically write `config.toml` and exit without touching the keystore. Otherwise load `~/.starbitrage/config.toml` (or `--config`), validate all fields (including `external_addrs` multiaddrs and positive timer/cap invariants), run `apply_config_migration()`, and apply CLI overrides (`--log-level`, `--datadir`).
 2.  **Tracing / logging**: Initialise `tracing_subscriber` at the configured log level and emit any collected deprecation warnings (`[node] bootstrap`).
-3.  **Data dir, SQLite DB, PID file & signal handler**: Ensure `data_dir` exists, open/migrate `starbitrage.db` (v7 schema with `discovered_systems`), write `pid_file` (detecting stale vs. live PIDs), and spawn the SIGINT/SIGTERM/SIGHUP handler.
+3.  **Data dir, SQLite DB, PID file & signal handler**: Ensure `data_dir` exists, open/migrate `starbitrage.db` (v8 schema with `discovered_systems`), write `pid_file` (detecting stale vs. live PIDs), and spawn the SIGINT/SIGTERM/SIGHUP handler.
 4.  **Identity**: Perform a silent permissions inspection on any observable passphrase file (`observable_passphrase_file()`) and resolve the keystore passphrase (credential → file → env → TTY prompt) unless `--master-secret` / `STARBITRAGE_MASTER_SECRET` (#124) is given, then load or generate `node_keyfile.json`.
 5.  **Peer Store Load, `first_ever_start`, Config Merge & Scoped Prune (#108 Ruling 3A)**: Load `peers.json` into `PeerManager` and capture `first_ever_start = peer_manager.all_peers().is_empty()` once before any config merge (never shadowed later). Register `bootstrap_nodes` and deduplicated `favored_peers` in `config_addrs`, run `merge_startup_config_peers` (upserting `favored_peers` as `Disconnected` with `is_favored = true` and restoring `bootstrap_nodes` addrs only onto existing `PeerInfo` rows), and run `prune_unroutable_scoped(has_local_lan_scope)` (stripping learned private/Docker/RFC 2544 IPs on public nodes while retaining address-less `PeerInfo` rows with `addrs: []` and `removed_peers == 0`). Filter non-favored `RelayOnly` peers out of startup mesh dial candidates (`is_startup_mesh_dialable`).
-6.  **Swarm Build & External Address Confirmation**: Construct `SbSwarm` with `identify` (`/starbitrage/identify`, `starbitrage/0.10.0`, `cache_size = 0`), `kad` (`/starbitrage/kad`, pinned to `Client` when `kad_mode = "auto"`), `handshake` (`/starbitrage/handshake`), `reachability` (`/starbitrage/reachability`), `announce` (`/starbitrage/announce`), `entropy` (`/starbitrage/genesis/entropy`), `galaxy` (`/starbitrage/galaxy`), `system_probe` (`/starbitrage/system`), `ping`, per-connection `keepalive`, `app_keepalive` (`/starbitrage/keepalive`), `disconnect` (`/starbitrage/disconnect`), `relay_server` (`(0, 0)` when `relay_enabled = false`), `relay_client`, `dcutr`, `autonat`, and `connection_limits` (`max_pending_incoming = max_pending_pre_handshake`). Initialise `NatState` and confirm any configured `[network] external_addrs` on the swarm.
+6.  **Swarm Build & External Address Confirmation**: Construct `SbSwarm` with `identify` (`/starbitrage/identify`, `starbitrage/0.10.1`, `cache_size = 0`), `kad` (`/starbitrage/kad`, pinned to `Client` when `kad_mode = "auto"`), `handshake` (`/starbitrage/handshake`), `reachability` (`/starbitrage/reachability`), `announce` (`/starbitrage/announce`), `entropy` (`/starbitrage/genesis/entropy`), `galaxy` (`/starbitrage/galaxy`), `system_probe` (`/starbitrage/system`), `ping`, per-connection `keepalive`, `app_keepalive` (`/starbitrage/keepalive`), `disconnect` (`/starbitrage/disconnect`), `relay_server` (`(0, 0)` when `relay_enabled = false`), `relay_client`, `dcutr`, `autonat`, and `connection_limits` (`max_pending_incoming = max_pending_pre_handshake`). Initialise `NatState` and confirm any configured `[network] external_addrs` on the swarm.
 7.  **Listen & 3-Branch Startup Dial (#108 Ruling 3A)**: Bind configured `listen_addrs` (`[]` is valid for pure outbound-only nodes), the Unix JSON-RPC socket, and — when `[web] enabled = true` or `--web`/`--web-listen` is passed — spawn the read-only HTTP + WS visualizer server (`src/daemon/web.rs::spawn_server`), feeding only `Public`/`Dns` non-circuit addresses into Kademlia. Branch A (`first_ever_start == true`): dial `bootstrap_nodes` immediately **and** any configured `favored_peers` not already in `bootstrap_nodes`. Branch C (`!first_ever_start && known_peer_candidates.is_empty()`, e.g. all retained peers have `addrs: []`): fall back to `bootstrap_nodes` immediately without waiting on an empty reconnect round. Branch B (dialable known peers exist): dial `known_peer_candidates` and arm `bootstrap_fallback_secs`.
 8.  **Timers**:
     - **DHT refresh** (`dht_refresh_interval_secs`), **Reconnect / bootstrap fallback / runtime recovery** (`reconnect_interval_secs` / `bootstrap_fallback_secs`), **Peer-save** (`peer_save_interval_secs`), **Capacity recompute** (`min_settling_interval_secs`), **Re-attestation** (`re_attest_timeout_secs`).
@@ -609,13 +611,14 @@ Issue #81 adds a **Star System key** between the Node key and the Species key (f
 
 `src/storage/migrate.rs` is a **separate mechanism from the config-file migration** in §2.3a (`src/daemon/migration.rs`) — one migrates `config.toml`, the other migrates the SQLite schema. Do not conflate them.
 
-- Schema version is tracked via SQLite's `PRAGMA user_version` (current: **7**); a `schema_migrations` audit table records each applied step.
+- Schema version is tracked via SQLite's `PRAGMA user_version` (current: **8**); a `schema_migrations` audit table records each applied step.
 - Migrations are ordered, transactional, and contiguous (`from_version` must match the DB's current version or the migration aborts).
 - **Before every migration step**, an online backup is taken via rusqlite's `backup::Backup` API, written to `{db_path}.pre-v{from_version}` (e.g. `starbitrage.db.pre-v0`) — the same `.pre-<version>` naming convention as the config migration backups. Prior backups are **never deleted**.
 - A fresh (empty) database is created directly at the current schema version, without replaying historical migrations.
 - **v5 → v6 (Issue #92)**: adds the `sighting_ledger` table (and its `system_id`/`peer_id` indexes). `create_sighting_ledger_schema()` uses `CREATE TABLE/INDEX IF NOT EXISTS` and is called from both the fresh-database path and `migrate_v5_to_v6()`, so it is idempotent. Before this fix the table was only ever created by the forward-migration path — a node whose DB was already at the latest `user_version` (e.g. a freshly-migrated or fresh-installed 0.6.x node) never got the table, and every signed Announce was then misreported as an `UnattestedKeyChange` suspicion signal because the sighting-ledger lookup failed as a missing-table error rather than a genuine key-change. The fix also ensures local storage errors during Announce verification are reported as storage errors rather than being folded into the attestation-failure path, so a transient local I/O problem no longer penalizes the sending peer's reputation (commits for #92, plus a related #93 fix below).
 
-- **v6 → v7 (Issue #16)**: adds the `discovered_systems` galaxy-map catalog (with `idx_discovered_systems_{host_peer,pubkey,name}` indexes and `CHECK (status IN ('homestar','fallow','galactic_seed'))`) plus the `announce_timestamp` monotonic replay guard. Additive-only — `create_discovered_systems_schema()` uses `CREATE TABLE/INDEX IF NOT EXISTS` from both the fresh-database path and `migrate_v6_to_v7()`. `CURRENT_SCHEMA_VERSION` is **7**.
+- **v6 → v7 (Issue #16)**: adds the `discovered_systems` galaxy-map catalog (with `idx_discovered_systems_{host_peer,pubkey,name}` indexes and `CHECK (status IN ('homestar','fallow','galactic_seed'))`) plus the `announce_timestamp` monotonic replay guard. Additive-only — `create_discovered_systems_schema()` uses `CREATE TABLE/INDEX IF NOT EXISTS` from both the fresh-database path and `migrate_v6_to_v7()`.
+- **v7 → v8 (Issue #30, SE Run #1715)**: adds `origin_created_at INTEGER NOT NULL DEFAULT 0`, `origin_is_live_ceremony INTEGER NOT NULL DEFAULT 0 CHECK (IN (0,1))`, and `last_probed_at INTEGER` to `discovered_systems`, backfilling `origin_created_at` from `announce_timestamp` and `last_probed_at` from `last_seen_online_at`. The signed-payload fields (`created_at`, `is_live_ceremony`) are now preserved verbatim so `SyncCatalog` round-trips re-verify against `host_signature` even when store and sign timestamps differ, and the liveness timestamp powers the 3-state on-demand liveness model (#32/#33). Additive-only — the shared `apply_discovered_systems_v8_columns()` helper runs from both the fresh-database path and `migrate_v7_to_v8()`, keeping `sqlite_master.sql` bit-for-bit identical between fresh and migrated databases. On first `v0.10.1` boot the daemon self-heals stale pre-`v8` local rows by re-announcing local committed systems with strictly monotonic `announce_timestamp`s sourced from the authoritative certificate commit time. `CURRENT_SCHEMA_VERSION` is **8**.
 
 
 ### 5.7 Unified Wire Protocol 1.0.0 Hard Cutover & 1.1.0 Minor Bump (Issues #79, #80, #111, #112, #16)

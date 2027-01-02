@@ -1147,12 +1147,13 @@ mod tests {
             format!("starbitrage/{}", env!("CARGO_PKG_VERSION")),
             "agent_version must be starbitrage/<CARGO_PKG_VERSION>"
         );
-        // Derivation (#120, re-baselined at v0.9.2; #16 Chunk 5): the literal
-        // pin follows the workspace version bump to 0.10.0.
+        // Derivation (#120, re-baselined at v0.9.2; #16 Chunk 5; #29
+        // Chunk 4 / SE #1715): the literal pin follows the workspace
+        // version bump to 0.10.1.
         assert_eq!(
             build_agent_version(),
-            "starbitrage/0.10.0",
-            "agent_version must literally be starbitrage/0.10.0 at this release"
+            "starbitrage/0.10.1",
+            "agent_version must literally be starbitrage/0.10.1 at this release"
         );
         // Derivation (A4 / TC-112-021): build_swarm constructs the SbSwarm
         // with the versionless protocol suite with zero panic.
