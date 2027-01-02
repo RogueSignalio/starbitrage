@@ -4,8 +4,8 @@
 # Verifies:
 #   1. install.sh -y --data-dir=DIR creates DIR mode 0700 at install time
 #   2. install.sh stdout includes export guidance for STARBITRAGE_DATA_DIR
-#   3. tw honours STARBITRAGE_DATA_DIR at runtime (writes DB to custom dir)
-#   4. Without the env var, tw falls back to $HOME/.starbitrage/ and does NOT
+#   3. sb honours STARBITRAGE_DATA_DIR at runtime (writes DB to custom dir)
+#   4. Without the env var, sb falls back to $HOME/.starbitrage/ and does NOT
 #      touch the custom dir (negative confirmation)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -36,10 +36,10 @@ echo "$OUTPUT" | grep -q "export STARBITRAGE_DATA_DIR" \
     || { echo "FAIL: install.sh stdout does not contain export guidance for STARBITRAGE_DATA_DIR"; exit 1; }
 
 # ---------------------------------------------------------------------------
-# Steps 7-8: Run tw init WITH env var set; assert exit 0
+# Steps 7-8: Run sb init WITH env var set; assert exit 0
 # ---------------------------------------------------------------------------
 STARBITRAGE_DATA_DIR="$DATA_DIR" "$T/usr/bin/sb" init >/dev/null 2>&1 \
-    || { echo "FAIL: tw init with STARBITRAGE_DATA_DIR=\"$DATA_DIR\" failed"; exit 1; }
+    || { echo "FAIL: sb init with STARBITRAGE_DATA_DIR=\"$DATA_DIR\" failed"; exit 1; }
 
 # ---------------------------------------------------------------------------
 # Step 9: starbitrage.db exists in DATA_DIR and is a valid SQLite file
@@ -53,7 +53,7 @@ file "$DATA_DIR/starbitrage.db" | grep -qi "sqlite" \
 DB_MTIME=$(stat -c %Y "$DATA_DIR/starbitrage.db")
 
 # ---------------------------------------------------------------------------
-# Step 10: Negative confirmation — run tw init WITHOUT env var.
+# Step 10: Negative confirmation — run sb init WITHOUT env var.
 #   Override HOME so the fallback path ($HOME/.starbitrage/) stays in a sandbox
 #   and does not pollute the real home directory.  DATA_DIR must be untouched.
 # ---------------------------------------------------------------------------
@@ -61,6 +61,6 @@ HOME="$FAKE_HOME" "$T/usr/bin/sb" init >/dev/null 2>&1 || true
 
 DB_MTIME2=$(stat -c %Y "$DATA_DIR/starbitrage.db")
 [ "$DB_MTIME2" -eq "$DB_MTIME" ] \
-    || { echo "FAIL: $DATA_DIR/starbitrage.db was modified when tw ran without STARBITRAGE_DATA_DIR (mtime changed from $DB_MTIME to $DB_MTIME2)"; exit 1; }
+    || { echo "FAIL: $DATA_DIR/starbitrage.db was modified when sb ran without STARBITRAGE_DATA_DIR (mtime changed from $DB_MTIME to $DB_MTIME2)"; exit 1; }
 
 echo "PASS: TC-SHN-005"

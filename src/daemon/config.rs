@@ -1735,7 +1735,7 @@ bootstrap = true
     fn tc_db_cfg_002_absolute_database_path_used_directly() {
         let toml = r#"
 [daemon]
-data_dir = "/tmp/tw-test-data"
+data_dir = "/tmp/sb-test-data"
 log_level = "info"
 pid_file = "/tmp/sbd.pid"
 database_path = "/var/lib/starbitrage/my.db"
@@ -1752,7 +1752,7 @@ database_path = "/var/lib/starbitrage/my.db"
     fn tc_db_cfg_003_relative_database_path_resolved_to_data_dir() {
         let toml = r#"
 [daemon]
-data_dir = "/tmp/tw-test-data"
+data_dir = "/tmp/sb-test-data"
 log_level = "info"
 pid_file = "/tmp/sbd.pid"
 database_path = "subdir/game.db"
@@ -1760,7 +1760,7 @@ database_path = "subdir/game.db"
         let cfg: Config = toml::from_str(toml).expect("should parse");
         assert_eq!(
             cfg.db_path(),
-            std::path::PathBuf::from("/tmp/tw-test-data/subdir/game.db")
+            std::path::PathBuf::from("/tmp/sb-test-data/subdir/game.db")
         );
     }
 
@@ -1908,15 +1908,15 @@ favored_peers = []
     fn tc_nat_013_relay_enabled_and_favored_peers_together() {
         let toml = r#"
 [daemon]
-data_dir = "/tmp/tw-47"
+data_dir = "/tmp/sb-47"
 log_level = "info"
-pid_file = "/tmp/tw-47/sbd.pid"
+pid_file = "/tmp/sb-47/sbd.pid"
 
 [node]
 node_type = "homestar"
 
 [api]
-unix_socket = "/tmp/tw-47/sbd.sock"
+unix_socket = "/tmp/sb-47/sbd.sock"
 
 [network]
 listen_addrs = ["/ip4/0.0.0.0/tcp/4001"]

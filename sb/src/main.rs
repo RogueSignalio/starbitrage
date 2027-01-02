@@ -143,7 +143,7 @@ async fn run() -> Result<()> {
 }
 
 // =============================================================================
-// Issue #56: tw init — offline data-directory initialisation
+// Issue #56: sb init — offline data-directory initialisation
 // =============================================================================
 
 /// Prepare `dir` for offline init: reject an existing regular file, create
@@ -231,9 +231,9 @@ fn handle_init(data_dir: Option<PathBuf>, db: Option<PathBuf>) -> Result<()> {
 async fn handle_system(cmd: SystemCommands, socket_path: &PathBuf) -> Result<()> {
     match cmd {
         SystemCommands::Add { name: _ } => {
-            // TC-LEGACY-006: 'tw system add' has been removed in Phase 4.
+            // TC-LEGACY-006: 'sb system add' has been removed in Phase 4.
             // It no longer generates any system or touches any database.
-            eprintln!("Error: 'tw system add' has been removed in Phase 4. Use 'tw system generate' to create a candidate, then 'tw system keep' to commit it.");
+            eprintln!("Error: 'sb system add' has been removed in Phase 4. Use 'sb system generate' to create a candidate, then 'sb system keep' to commit it.");
             std::process::exit(1);
         }
 
@@ -287,7 +287,7 @@ async fn handle_system(cmd: SystemCommands, socket_path: &PathBuf) -> Result<()>
             } else {
                 println!("Genesis started. Request ID: {}", request_id);
                 println!("Status: {}", status);
-                println!("Poll with: tw system status {}", request_id);
+                println!("Poll with: sb system status {}", request_id);
             }
             Ok(())
         }
@@ -319,7 +319,7 @@ async fn handle_system(cmd: SystemCommands, socket_path: &PathBuf) -> Result<()>
                 .collect();
             if only_candidates.is_empty() {
                 println!("No candidate systems found.");
-                println!("Run `tw system generate` to create your first candidate.");
+                println!("Run `sb system generate` to create your first candidate.");
             } else {
                 print_candidates_table(&only_candidates, true);
             }
@@ -401,7 +401,7 @@ async fn handle_system(cmd: SystemCommands, socket_path: &PathBuf) -> Result<()>
                     }).count())
                     .unwrap_or(0);
                 if remaining == 0 {
-                    println!("No candidates remain. Use `tw system generate` to create new candidates.");
+                    println!("No candidates remain. Use `sb system generate` to create new candidates.");
                 }
             }
             Ok(())
@@ -692,7 +692,7 @@ fn print_candidates_table(candidates: &[serde_json::Value], only_candidates: boo
     if candidates.is_empty() {
         if only_candidates {
             println!("No candidate systems found.");
-            println!("Run `tw system generate` to create your first candidate.");
+            println!("Run `sb system generate` to create your first candidate.");
         } else {
             println!("No systems found.");
         }
@@ -710,7 +710,7 @@ fn print_candidates_table(candidates: &[serde_json::Value], only_candidates: boo
         println!("{:<5}  {:<30}  {:<10}  {:<8}  {:<12}  {}", id, name, spectral, slots, status, notable);
     }
     println!();
-    println!("Use `tw system show <name>` for full system details.");
+    println!("Use `sb system show <name>` for full system details.");
 }
 
 // =============================================================================
@@ -733,7 +733,7 @@ mod tests {
 
     // TC-CLI-010: sb init subcommand exists (design note: DB access via starbitrage crate)
     //
-    // Design evolution (Issue #56): `tw init` is an offline bootstrap command that
+    // Design evolution (Issue #56): `sb init` is an offline bootstrap command that
     // must create the SQLite schema WITHOUT a running daemon.  To support this,
     // `sb` now depends on the `starbitrage` crate (which brings in rusqlite) solely
     // for the `init` subcommand.  All other `sb` commands remain thin JSON-RPC
@@ -746,7 +746,7 @@ mod tests {
         let _init_neither  = Commands::Init { data_dir: None, db: None };
     }
 
-    // TC-LEGACY-006: tw system add has been removed in Phase 4.
+    // TC-LEGACY-006: sb system add has been removed in Phase 4.
     // This unit-level test verifies the Add variant is defined with the correct signature.
     // The integration-level test (tc_legacy_006_system_add_removed) verifies exit code and output.
     #[test]
@@ -767,14 +767,14 @@ mod tests {
         assert!(path.to_str().unwrap().ends_with("sbd.sock"));
     }
 
-    // TC-NDS-001: `tw node status` subcommand exists and is parseable.
+    // TC-NDS-001: `sb node status` subcommand exists and is parseable.
     #[test]
     fn tc_nds_001_node_status_command_exists() {
         // If NodeCommands::Status didn't exist, this wouldn't compile.
         let _cmd = NodeCommands::Status;
     }
 
-    // TC-NDS-002: `tw node peers` subcommand exists and is parseable.
+    // TC-NDS-002: `sb node peers` subcommand exists and is parseable.
     #[test]
     fn tc_nds_002_node_peers_command_exists() {
         let _cmd = NodeCommands::Peers;
@@ -805,8 +805,8 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Issue #56: tw init — unit-level tests (TC-CLI-026 through TC-CLI-033)
-    // Integration-level tests (actually running the tw binary) live in
+    // Issue #56: sb init — unit-level tests (TC-CLI-026 through TC-CLI-033)
+    // Integration-level tests (actually running the sb binary) live in
     // tests/test_cases.rs.
     // -------------------------------------------------------------------------
 
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn tc_cli_026_init_data_dir_happy_path() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let target = tmp.path().join("tw-test-026");
+        let target = tmp.path().join("sb-test-026");
         assert!(!target.exists(), "pre-condition: dir must not exist");
 
         handle_init(Some(target.clone()), None).expect("init must succeed");
@@ -835,7 +835,7 @@ mod tests {
     #[test]
     fn tc_cli_027_init_existing_dir_reused() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let target = tmp.path().join("tw-test-027");
+        let target = tmp.path().join("sb-test-027");
         std::fs::create_dir(&target).expect("pre-create dir");
         assert!(target.is_dir(), "pre-condition: dir already exists");
 
@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn tc_cli_028_init_no_clobber_existing_db() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let target = tmp.path().join("tw-test-028");
+        let target = tmp.path().join("sb-test-028");
         std::fs::create_dir(&target).expect("pre-create dir");
         let db_path = target.join("starbitrage.db");
         // Write a sentinel byte to the existing file.
@@ -875,7 +875,7 @@ mod tests {
     #[test]
     fn tc_cli_029_init_path_is_file_guard_exists() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let file_path = tmp.path().join("tw-test-029-file");
+        let file_path = tmp.path().join("sb-test-029-file");
         std::fs::write(&file_path, b"not-a-dir").expect("create file");
         assert!(file_path.exists() && !file_path.is_dir(), "pre-condition: path is a file");
         // Guard logic: if path exists and is not a directory, we exit(1).
@@ -916,13 +916,13 @@ mod tests {
         let orig_cwd = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(tmp.path()).expect("chdir");
 
-        let result = handle_init(Some(PathBuf::from("tw-test-032")), None);
+        let result = handle_init(Some(PathBuf::from("sb-test-032")), None);
 
         // Restore cwd regardless of outcome.
         std::env::set_current_dir(&orig_cwd).expect("restore cwd");
 
         result.expect("relative path init must succeed");
-        assert!(tmp.path().join("tw-test-032").join("starbitrage.db").exists());
+        assert!(tmp.path().join("sb-test-032").join("starbitrage.db").exists());
     }
 
     // TC-CLI-033: handle_init with empty string path — should fail gracefully.

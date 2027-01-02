@@ -1448,3 +1448,159 @@ fn tc_016_035_packaging_and_tarball_docs_gate() {
         );
     }
 }
+
+// =============================================================================
+// SE run #1715 Chunk 2 (#31): TC-031-002/003 — repo-wide zero-legacy CLI
+// subcommand hint guard (pure Rust word-boundary scanner + kill-checks).
+// =============================================================================
+
+/// TC-031-002/003 (#31): pure Rust word-boundary scanner — ZERO new crate
+/// dependencies (no `regex`; `Cargo.lock` stays lean and the `tc_112_011`
+/// self-audit stays clean).
+///
+/// Returns the 1-based line numbers in `text` carrying a legacy CLI
+/// subcommand hint: the pre-0.9 two-letter binary token (assembled at
+/// runtime via `concat!("t", "w")` so this file's own source carries no bare
+/// legacy literal), case-insensitively, bounded before by a line start or a
+/// non-alphanumeric/underscore byte, followed by one or more ASCII
+/// whitespace characters and one of the `system` / `node` / `init`
+/// subcommand words, itself followed by a word boundary — scanning BOTH
+/// code and comments.
+fn find_legacy_cli_subcommand_hints(text: &str) -> Vec<usize> {
+    let legacy = concat!("t", "w");
+    let subcommands = ["system", "node", "init"];
+    let mut hits: Vec<usize> = Vec::new();
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.to_ascii_lowercase();
+        let bytes = line.as_bytes();
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(legacy) {
+            let at = from + rel;
+            let after = at + legacy.len();
+            // Word boundary BEFORE the token: line start or a preceding
+            // byte that is neither alphanumeric nor `_` (embedded letter
+            // runs inside identifiers or base64 blobs never match).
+            let bounded_before =
+                at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+            // One or more ASCII whitespace bytes AFTER the token (an
+            // underscore join, e.g. `tw_node_status`, is NOT a hint).
+            let mut kw = after;
+            while kw < bytes.len() && bytes[kw].is_ascii_whitespace() {
+                kw += 1;
+            }
+            if bounded_before && kw > after {
+                for sub in subcommands {
+                    if line[kw..].starts_with(sub) {
+                        let end = kw + sub.len();
+                        let bounded_after = end == bytes.len()
+                            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                        // Record each offending line once, even if it
+                        // carries several legacy hints.
+                        if bounded_after && hits.last().copied() != Some(line_idx + 1) {
+                            hits.push(line_idx + 1);
+                        }
+                    }
+                }
+            }
+            from = at + 1;
+        }
+    }
+    hits
+}
+
+/// Recursively collect `path:line` offender records for every `ext` file
+/// under `dir` carrying a legacy CLI subcommand hint (TC-031-002 walk
+/// helper — mirrors the stack-based recursive walk in `tc_123_006`).
+fn collect_legacy_cli_hint_offenders(dir: &std::path::Path, ext: &str, offenders: &mut Vec<String>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", d.display()))
+        {
+            let entry = entry.expect("valid dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some(ext) {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for line in find_legacy_cli_subcommand_hints(&content) {
+                offenders.push(format!("{}:{}", path.display(), line));
+            }
+        }
+    }
+}
+
+/// TC-031-002 (#31, [ANTI-REGR]): repo-wide zero-legacy CLI subcommand hint
+/// guard — every `.rs` file under `src/` and `sb/` plus every `.sh` file
+/// under `tests/scripts/` (code AND comments) carries ZERO occurrences of
+/// the legacy pre-0.9 two-letter binary token followed by a `system` /
+/// `node` / `init` subcommand word, and `sb/src/main.rs` carries zero
+/// legacy `tw-test-*` temp-dir prefixes (replaced with `sb-test-*`).
+#[test]
+fn tc_031_zero_legacy_tw_cli_subcommand_hints() {
+    // ---- TC-031-003 positive kill-probes (the scanner MUST catch them) ----
+    // Every probe is assembled at runtime so this file's own source stays
+    // free of bare legacy literals.
+    let tw = concat!("t", "w");
+    let positives = [
+        format!("Run `{tw} system generate` to create your first candidate."),
+        format!("Poll with: {tw} system status req-1"),
+        format!("Usage: {tw}   init --data-dir /tmp/x"), // multi-space
+        format!("Check {tw} node status"),
+    ];
+    for probe in &positives {
+        let hits = find_legacy_cli_subcommand_hints(probe);
+        assert!(
+            !hits.is_empty(),
+            "K3: the scanner must catch the legacy hint in: {probe:?}"
+        );
+    }
+
+    // ---- TC-031-003 benign negative probes (zero false positives) ----
+    let negatives = [
+        // `tw` embedded inside `between` — the word boundary before must fail.
+        "distance between systems in light-years",
+        // `tw` embedded inside `network` — never a hint.
+        "local network node status",
+        // `tw` embedded inside `software` — never a hint.
+        "software init sequence",
+        // The canonical `sb` CLI spellings — never a hint.
+        "sb system generate && sb node status && sb init --data-dir .",
+        // The word `two` — the token must be exactly 2 letters + whitespace.
+        "two systems orbiting",
+    ];
+    for benign in &negatives {
+        let hits = find_legacy_cli_subcommand_hints(benign);
+        assert!(
+            hits.is_empty(),
+            "K3: the scanner must not false-positive on: {benign:?} (hits: {hits:?})"
+        );
+    }
+
+    // ---- TC-031-002 repo-wide walk ----
+    let root = workspace_dir();
+    let mut offenders: Vec<String> = Vec::new();
+    collect_legacy_cli_hint_offenders(&root.join("src"), "rs", &mut offenders);
+    collect_legacy_cli_hint_offenders(&root.join("sb"), "rs", &mut offenders);
+    collect_legacy_cli_hint_offenders(&root.join("tests").join("scripts"), "sh", &mut offenders);
+    assert!(
+        offenders.is_empty(),
+        "legacy CLI subcommand hints must not appear in src/, sb/, or tests/scripts/ \
+         (TC-031-002): {offenders:?}"
+    );
+
+    // ---- TC-031-002 addendum: zero legacy temp-dir prefixes in sb/src/main.rs ----
+    let sb_main = read_file("sb/src/main.rs");
+    let legacy_temp = concat!("t", "w", "-test-");
+    assert!(
+        !sb_main.contains(legacy_temp),
+        "sb/src/main.rs must carry no legacy `{legacy_temp}*` temp-dir prefixes \
+         (replaced with `sb-test-*`, TC-031-002)"
+    );
+}
+ 
