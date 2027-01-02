@@ -495,9 +495,23 @@ pub struct DiscoveredSystemRecord {
     pub announce_timestamp: i64,
     pub announce_signature: Vec<u8>,
     pub first_discovered_at: i64,
-    /// `NULL` until a liveness probe has seen the host online (probes are a
-    /// later chunk; preserved verbatim by the monotonic upsert).
+    /// `NULL` until a liveness probe has seen the host online; preserved
+    /// verbatim by the monotonic upsert.
     pub last_seen_online_at: Option<i64>,
+    /// The announcement's signed genesis commit time (Unix seconds),
+    /// preserved VERBATIM across storage so `catalog_announcements()` can
+    /// rebuild signature-valid `SyncCatalog` announcements — the v7
+    /// `first_discovered_at` proxy broke `host_signature` whenever the
+    /// store time differed from the sign time (issue #30, TC-030-003).
+    pub origin_created_at: i64,
+    /// The announcement's signed live-ceremony flag, preserved verbatim
+    /// alongside `origin_created_at` (issue #30).
+    pub origin_is_live_ceremony: bool,
+    /// Unix milliseconds of the most recent liveness probe, or `NULL` when
+    /// the system has never been probed (the 3-state `None` epistemic state,
+    /// issue #33).  Written only by [`touch_discovered_liveness`];
+    /// preserved verbatim by the monotonic upsert.
+    pub last_probed_at: Option<i64>,
 }
 
 impl DiscoveredSystemRecord {
@@ -562,6 +576,16 @@ impl DiscoveredSystemRecord {
             announce_signature: announcement.host_signature.clone(),
             first_discovered_at: now_unix,
             last_seen_online_at: None,
+            // #30 (SE Run #1715): the signed commit time and ceremony flag
+            // ride the storage row VERBATIM so the reconstructed
+            // `SyncCatalog` announcement re-verifies byte-for-byte
+            // (TC-030-003) — never proxy them from discovery time again.
+            origin_created_at: announcement.created_at,
+            origin_is_live_ceremony: announcement.is_live_ceremony,
+            // A newly ingested system has never been probed (issue #33:
+            // unprobed remote systems must report `online: null`, not
+            // `false`).
+            last_probed_at: None,
         })
     }
 }
@@ -576,7 +600,8 @@ pub fn load_discovered_system(
                 star_genome, spectral_class, orbital_slots, metallicity, x, y, z,
                 arm_index, galactic_radius, homeworld_name, homeworld_orbital_index,
                 species_name, cert_strength, certificate_json, provider_pubkeys_json,
-                announce_timestamp, announce_signature, first_discovered_at, last_seen_online_at
+                announce_timestamp, announce_signature, first_discovered_at, last_seen_online_at,
+                origin_created_at, origin_is_live_ceremony, last_probed_at
          FROM discovered_systems WHERE system_id = ?1",
         [system_id],
         |row| {
@@ -606,6 +631,9 @@ pub fn load_discovered_system(
                 announce_signature: row.get(22)?,
                 first_discovered_at: row.get(23)?,
                 last_seen_online_at: row.get(24)?,
+                origin_created_at: row.get(25)?,
+                origin_is_live_ceremony: row.get::<_, i64>(26)? != 0,
+                last_probed_at: row.get(27)?,
             })
         },
     );
@@ -628,14 +656,18 @@ pub fn count_discovered_systems(conn: &Connection) -> AnyhowResult<i64> {
 /// monotonic `announce_timestamp` replay guard (TC-016-015).
 ///
 /// * Semantics: absent `system_id` → INSERT; present row with a STRICTLY
-///   NEWER `announce_timestamp` → UPDATE (preserving `first_discovered_at`
-///   and `last_seen_online_at`); present row with an equal or older
-///   timestamp → zero-write no-op.
+///   NEWER `announce_timestamp` → UPDATE (preserving `first_discovered_at`,
+///   `last_seen_online_at` AND `last_probed_at` — liveness history is never
+///   clobbered by catalog refreshes, TC-030-003 outcome 2); present row
+///   with an equal or older timestamp → zero-write no-op.
 /// * Output: `true` when a row was inserted or updated (the caller
 ///   re-gossips 1 hop), `false` for a stale/duplicate replay (no re-gossip).
 /// * Side effects: writes to `discovered_systems`.  The guard is a single
 ///   atomic `INSERT .. ON CONFLICT .. DO UPDATE .. WHERE` statement, so
 ///   concurrent ingestions cannot interleave a check-then-write race.
+///   The signed origin fields (`origin_created_at`,
+///   `origin_is_live_ceremony`) DO update on conflict — a newer verified
+///   announcement replaces them wholesale (issue #30).
 pub fn upsert_discovered_system(
     conn: &Connection,
     record: &DiscoveredSystemRecord,
@@ -646,9 +678,10 @@ pub fn upsert_discovered_system(
           star_genome, spectral_class, orbital_slots, metallicity, x, y, z,
           arm_index, galactic_radius, homeworld_name, homeworld_orbital_index,
           species_name, cert_strength, certificate_json, provider_pubkeys_json,
-          announce_timestamp, announce_signature, first_discovered_at, last_seen_online_at)
+          announce_timestamp, announce_signature, first_discovered_at, last_seen_online_at,
+          origin_created_at, origin_is_live_ceremony, last_probed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
          ON CONFLICT(system_id) DO UPDATE SET
              name = excluded.name,
              status = excluded.status,
@@ -671,7 +704,9 @@ pub fn upsert_discovered_system(
              certificate_json = excluded.certificate_json,
              provider_pubkeys_json = excluded.provider_pubkeys_json,
              announce_timestamp = excluded.announce_timestamp,
-             announce_signature = excluded.announce_signature
+             announce_signature = excluded.announce_signature,
+             origin_created_at = excluded.origin_created_at,
+             origin_is_live_ceremony = excluded.origin_is_live_ceremony
          WHERE excluded.announce_timestamp > discovered_systems.announce_timestamp",
         rusqlite::params![
             record.system_id,
@@ -699,6 +734,9 @@ pub fn upsert_discovered_system(
             record.announce_signature,
             record.first_discovered_at,
             record.last_seen_online_at,
+            record.origin_created_at,
+            record.origin_is_live_ceremony,
+            record.last_probed_at,
         ],
     )
     .map_err(|e| anyhow::Error::new(e).context("upserting discovered system"))?;
@@ -1253,26 +1291,40 @@ pub fn system_probe_behaviour() -> libp2p::request_response::Behaviour<SystemPro
 
 /// Load all locally-committed `systems` rows (`homestar`, `fallow`,
 /// `galactic_seed`) as fully signed self-announcements ready for
-/// `discovered_systems` upsert and catalog sync (sbd startup).
+/// `discovered_systems` upsert and catalog sync (sbd startup +
+/// `genesis.keep`).
 ///
 /// * Inputs: `conn` — the node's SQLite database; `identity` — the node's
-///   Ed25519 identity (the announcements' host, and the genesis key).
+///   Ed25519 identity (the announcements' host, and the genesis key);
+///   `now_unix` — the caller's Unix-seconds clock (startup sync and
+///   same-second keeps pass their own value so the monotonic guard can be
+///   exercised deterministically, TC-030-005/006).
 /// * Output: one announcement per committed system row.
 /// * Errors: malformed rows (genome/pubkey lengths) or a missing
 ///   certificate for a `homestar`/`fallow` row.
 /// * Side effects: none (reads only).
+///
+/// # Startup self-heal (issue #30, TC-030-005)
+///
+/// Every announcement carries an `announce_timestamp` of
+/// `now_unix.max(prev_ts + 1)` — STRICTLY greater than any pre-existing
+/// `discovered_systems` row for the same `system_id`, including same-second
+/// and future-skewed stale rows written by older versions.  Because the
+/// fresh `host_signature` is signed over the authoritative `created_at`
+/// (`genesis_certificates.created_at` for homestar/fallow, the preserved
+/// `origin_created_at` / `first_discovered_at` / `now_unix` fallback chain
+/// for cert-less `galactic_seed` rows), the subsequent upsert overwrites
+/// stale/unverifiable pre-v8 local rows unconditionally on the first
+/// `v0.10.1` boot.
 pub fn local_committed_announcements(
     conn: &Connection,
     identity: &crate::daemon::identity::NodeIdentity,
+    now_unix: i64,
 ) -> AnyhowResult<Vec<GalaxySystemAnnouncement>> {
     let host_pubkey = crate::daemon::entropy::pubkey_from_identity(identity)?;
     let host_secret = crate::daemon::entropy::secret_from_identity(identity)?;
     let host_peer_id = peer_id_from_ed25519_pubkey(&host_pubkey)
         .ok_or_else(|| anyhow::anyhow!("host identity is not a valid Ed25519 key"))?;
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
 
     let mut stmt = conn.prepare(
         "SELECT name, star_genome, entropy_pool, node_pubkey, nonce, status,
@@ -1303,28 +1355,75 @@ pub fn local_committed_announcements(
             continue;
         }
         let genesis_pubkey: [u8; 32] = node_pubkey.as_slice().try_into().expect("len checked");
-        let proof = match status.as_str() {
+        let system_id = derive_system_id(&star_genome, &genesis_pubkey);
+        // Existing-row lookup (single query): the previous announce
+        // timestamp (monotonic replay guard) plus the preserved origin
+        // fields (the galactic_seed created_at fallback chain).
+        let existing: Option<(i64, i64, i64)> = conn
+            .query_row(
+                "SELECT origin_created_at, first_discovered_at, announce_timestamp
+                 FROM discovered_systems WHERE system_id = ?1",
+                [&system_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(|e| anyhow::Error::new(e).context("reading existing discovered-system row"))?;
+        let (existing_origin, existing_first, prev_ts) = match existing {
+            Some((origin, first, prev)) => (origin, Some(first), Some(prev)),
+            None => (0, None, None),
+        };
+        let (proof, created_at) = match status.as_str() {
             // A cert-less seed system proves itself by its SHAKE256 preimage
             // (its own entropy pool + key + nonce ARE the preimage).
-            "galactic_seed" => SystemLegitimacyProof::BootstrapSeed {
-                entropy_pool,
-                seed_pubkey: genesis_pubkey,
-                nonce,
-            },
-            // homestar/fallow carry a genesis certificate; fall back to the
-            // solo-announcement shape only when the certificate row is
-            // genuinely absent is NOT allowed (0-provider announcements are
-            // rejected by our own verifier) — so skip certificate-less rows.
+            // created_at fallback chain (issue #30): the preserved
+            // `origin_created_at` (> 0) from a prior sync, else the row's
+            // `first_discovered_at`, else `now_unix` on first discovery.
+            "galactic_seed" => {
+                let created_at = if existing_origin > 0 {
+                    existing_origin
+                } else if let Some(first) = existing_first {
+                    first
+                } else {
+                    now_unix
+                };
+                (
+                    SystemLegitimacyProof::BootstrapSeed {
+                        entropy_pool,
+                        seed_pubkey: genesis_pubkey,
+                        nonce,
+                    },
+                    created_at,
+                )
+            }
+            // homestar/fallow carry a genesis certificate; a missing
+            // certificate row is NOT allowed (0-provider announcements are
+            // rejected by our own verifier) — skip certificate-less rows.
+            // WHY the certificate's created_at: `systems` has no created_at
+            // column — `genesis_certificates.created_at` IS the
+            // authoritative genesis commit time (TC-030-005 outcome 1).
             _ => match load_certificate_for_system(conn, &name)? {
-                Some(cert) => SystemLegitimacyProof::Certificate(cert),
+                Some((cert, cert_created_at)) => {
+                    (SystemLegitimacyProof::Certificate(cert), cert_created_at)
+                }
                 None => {
                     tracing::warn!(system = %name, status = %status, "committed system lacks a genesis certificate — skipping galaxy sync");
                     continue;
                 }
             },
         };
+        // Monotonic replay guard (issue #30 self-heal): the fresh signature
+        // must beat ANY pre-existing row — including same-second and
+        // future-skewed stale rows (TC-030-005 outcome 3).
+        let announce_timestamp = match prev_ts {
+            Some(prev) => now_unix.max(prev + 1),
+            None => now_unix,
+        };
         let mut announcement = GalaxySystemAnnouncement {
-            system_id: derive_system_id(&star_genome, &genesis_pubkey),
+            system_id,
             name,
             status,
             host_peer_id: host_peer_id.clone(),
@@ -1334,10 +1433,14 @@ pub fn local_committed_announcements(
             homeworld_name,
             homeworld_orbital_index: homeworld_orbital_index.map(|v| v as u8),
             species_name,
-            // The local node is the genesis node, so the commit time IS the
-            // announcement time on the first sync.
-            created_at: now_unix,
-            announce_timestamp: now_unix,
+            // #30: the AUTHORITATIVE commit time (certificate row /
+            // preserved origin), never the discovery time — signed so the
+            // announcement re-verifies on every peer.
+            created_at,
+            announce_timestamp,
+            // Startup sync is a catalog refresh, not a birth: the ceremony
+            // beam gate (sbd's ingest) requires `is_live_ceremony == true`
+            // AND a live-gossip source, so this stays false here.
             is_live_ceremony: false,
             proof,
             host_signature: Vec::new(),
@@ -1350,13 +1453,16 @@ pub fn local_committed_announcements(
 
 /// Load the genesis certificate of the (first) system row named `name`
 /// back into a [`GenesisCertificate`] (reversing
-/// `storage::load_genesis_certificate`'s hex projections).
+/// `storage::load_genesis_certificate`'s hex projections), together with
+/// the certificate row's `created_at` (Unix seconds) — the authoritative
+/// genesis commit time for `homestar`/`fallow` systems (issue #30).
 ///
+/// * Output: `Ok(Some((cert, created_at)))` when a certificate row exists.
 /// * Errors: storage failures.  `Ok(None)` when no certificate row exists.
 fn load_certificate_for_system(
     conn: &Connection,
     system_name: &str,
-) -> AnyhowResult<Option<GenesisCertificate>> {
+) -> AnyhowResult<Option<(GenesisCertificate, i64)>> {
     let found: Option<i64> = conn
         .query_row(
             "SELECT c.id FROM genesis_certificates c
@@ -1431,7 +1537,6 @@ fn load_certificate_for_system(
                 })
             })
             .collect();
-    let _ = ts_placeholder(&created_at);
     let provider_pubkeys: Vec<Vec<u8>> =
         provider_rows.iter().map(|(pk, _, _, _, _)| pk.clone()).collect();
     let strength_label = match cert_strength.as_str() {
@@ -1441,38 +1546,40 @@ fn load_certificate_for_system(
         "verified" => entropy::CertStrength::Verified,
         _ => entropy::CertStrength::FullyVerified,
     };
-    Ok(Some(GenesisCertificate {
-        genome,
-        nonce,
-        node_pubkey,
-        provider_pubkeys,
-        verification_signatures,
-        node_signature: node_signature.unwrap_or_default(),
-        strength: strength_label,
-    }))
-}
-
-/// Keep `created_at` referenced (loaded for future wire use; the
-/// announcement's own `created_at` carries it).
-fn ts_placeholder(created_at: &i64) -> i64 {
-    *created_at
+    Ok(Some((
+        GenesisCertificate {
+            genome,
+            nonce,
+            node_pubkey,
+            provider_pubkeys,
+            verification_signatures,
+            node_signature: node_signature.unwrap_or_default(),
+            strength: strength_label,
+        },
+        // #30 (SE Run #1715): the certificate row's commit time — the
+        // announcement's `created_at` is signed over it verbatim so a
+        // `SyncCatalog` round-trip re-verifies (TC-030-003/005).
+        created_at,
+    )))
 }
 
 /// Rebuild catalog announcements from the `discovered_systems` rows.
 ///
 /// * Purpose: server side of `SyncCatalog` — every stored row becomes a
-///   re-announcable [`GalaxySystemAnnouncement`].  The v7 schema does not
-///   carry the original genesis commit time, so the row's
-///   `first_discovered_at` proxies it (disclosed in the SE #1692 report);
-///   `created_at` is informational only and never covered by any signature
-///   that would reject the proxy.
+///   re-announcable [`GalaxySystemAnnouncement`].  #30 (SE Run #1715):
+///   `created_at` and `is_live_ceremony` are restored VERBATIM from the
+///   preserved `origin_created_at` / `origin_is_live_ceremony` columns —
+///   both are covered by the announcement's `host_signature`, so any
+///   proxy (the old `first_discovered_at` stand-in) produced a row that
+///   FAILED `verify_galaxy_announcement()` on every peer whenever
+///   `t_store != t_sign` (TC-030-003).
 /// * Side effects: none (reads only).
 pub fn catalog_announcements(conn: &Connection) -> AnyhowResult<Vec<GalaxySystemAnnouncement>> {
     let mut stmt = conn.prepare(
         "SELECT system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey,
                 star_genome, homeworld_name, homeworld_orbital_index, species_name,
                 cert_strength, certificate_json, announce_timestamp, announce_signature,
-                first_discovered_at
+                first_discovered_at, origin_created_at, origin_is_live_ceremony
          FROM discovered_systems ORDER BY system_id ASC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -1492,12 +1599,14 @@ pub fn catalog_announcements(conn: &Connection) -> AnyhowResult<Vec<GalaxySystem
             row.get::<_, i64>(12)?,
             row.get::<_, Vec<u8>>(13)?,
             row.get::<_, i64>(14)?,
+            row.get::<_, i64>(15)?,
+            row.get::<_, i64>(16)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome, homeworld_name, homeworld_orbital_index, species_name, _cert_strength, certificate_json, announce_timestamp, announce_signature, first_discovered_at) =
+        let (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome, homeworld_name, homeworld_orbital_index, species_name, _cert_strength, certificate_json, announce_timestamp, announce_signature, _first_discovered_at, origin_created_at, origin_is_live_ceremony) =
             row.map_err(|e| anyhow::Error::new(e).context("reading discovered_systems row"))?;
         let host_node_pubkey: [u8; 32] = host_node_pubkey.as_slice().try_into().map_err(|_| {
             anyhow::anyhow!("discovered_systems.host_node_pubkey must be 32 bytes")
@@ -1518,11 +1627,13 @@ pub fn catalog_announcements(conn: &Connection) -> AnyhowResult<Vec<GalaxySystem
             homeworld_name,
             homeworld_orbital_index: homeworld_orbital_index.map(|v| v as u8),
             species_name,
-            // WHY first_discovered_at: the v7 schema stores no original
-            // commit time; see the function docs for the proxy disclosure.
-            created_at: first_discovered_at,
+            // WHY the origin columns (issue #30): both fields are SIGNED
+            // material — restore them verbatim so the reconstructed
+            // announcement passes `verify_galaxy_announcement()` on every
+            // peer, across any store/sign time skew (TC-030-003/004).
+            created_at: origin_created_at,
             announce_timestamp,
-            is_live_ceremony: false,
+            is_live_ceremony: origin_is_live_ceremony != 0,
             proof,
             host_signature: announce_signature,
         });
@@ -1584,37 +1695,61 @@ pub fn provider_system_positions(
     Ok(out)
 }
 
-/// Update a discovered system's liveness record (TC-016-028 / AC7).
+/// Update a discovered system's liveness record (TC-016-028 / AC7;
+/// 3-state model per issues #32/#33, SE Run #1715).
 ///
-/// * `online = true` stamps `last_seen_online_at = now_ms`; `false` clears
-///   it to NULL.  Returns the PREVIOUS online state so callers emit
-///   transition events (`system_online` / `system_offline`) only on flips.
-/// * Side effects: writes `discovered_systems.last_seen_online_at`.
+/// * Inputs: `system_id` — the 32-hex discovered-system id; `online` — the
+///   probe answer; `now_ms` — Unix milliseconds of the probe.
+/// * Returns the PREVIOUS 3-state liveness:
+///   `None` — never probed (`last_probed_at` and `last_seen_online_at`
+///   both `NULL`), `Some(true)` — probed online (last seen set),
+///   `Some(false)` — probed offline (probed but never seen).  Callers emit
+///   transition events only on actual state changes.
+/// * Side effects: writes BOTH columns in one UPDATE —
+///   `last_probed_at = now_ms` (the probe happened) and
+///   `last_seen_online_at = now_ms` when online / `NULL` when offline.
+///   WHY stamp `last_probed_at` even on offline answers: the 3-state model
+///   distinguishes "we probed and it was down" (`Some(false)`) from
+///   "we never looked" (`None`) — the #33 fix (TC-032-005/006).
+///   A missing row is a no-op that reports `None` (nothing to stamp).
 pub fn touch_discovered_liveness(
     conn: &Connection,
     system_id: &str,
     online: bool,
     now_ms: i64,
-) -> AnyhowResult<bool> {
-    // Option<Option<i64>>: outer = row found?, inner = online?
-    let previous_online: Option<Option<i64>> = conn
+) -> AnyhowResult<Option<bool>> {
+    let prior: Option<(Option<i64>, Option<i64>)> = conn
         .query_row(
-            "SELECT last_seen_online_at FROM discovered_systems WHERE system_id = ?1",
+            "SELECT last_seen_online_at, last_probed_at FROM discovered_systems
+             WHERE system_id = ?1",
             [system_id],
-            |row| row.get::<_, Option<i64>>(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => rusqlite::Error::QueryReturnedNoRows,
-            other => other,
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
         })
-        .ok();
-    let _ = &previous_online;
+        .map_err(|e| anyhow::Error::new(e).context("reading liveness prior state"))?;
+    let Some((last_seen, last_probed)) = prior else {
+        // Unknown system id: nothing to stamp (and nothing was probed).
+        return Ok(None);
+    };
+    let previous = if last_seen.is_some() {
+        Some(true)
+    } else if last_probed.is_some() {
+        Some(false)
+    } else {
+        None
+    };
     conn.execute(
-        "UPDATE discovered_systems SET last_seen_online_at = ?2 WHERE system_id = ?1",
-        rusqlite::params![system_id, if online { Some(now_ms) } else { None }],
+        "UPDATE discovered_systems
+         SET last_probed_at = ?2, last_seen_online_at = ?3
+         WHERE system_id = ?1",
+        rusqlite::params![system_id, now_ms, if online { Some(now_ms) } else { None }],
     )
     .map_err(|e| anyhow::Error::new(e).context("updating liveness"))?;
-    Ok(previous_online.flatten().is_some())
+    Ok(previous)
 }
 
 /// #16 (Step 6 R2 fix, Blocker #3): verify a `SignedClockAttestation`
@@ -1644,16 +1779,21 @@ pub fn verify_clock_attestation_for_record(
         && verify_clock_attestation(att)
 }
 
-/// #16 (Step 6 R2 fix, Minor #1): apply a liveness transition with
-/// transition-only event emission.
+/// #16 (Step 6 R2 fix, Minor #1; 3-state rework per issues #32/#33, SE Run
+/// #1715): apply a liveness transition with transition-only event emission.
 ///
-/// * Stamps `discovered_systems.last_seen_online_at` (online) or NULLs it
-///   (offline) via [`touch_discovered_liveness`], then emits
-///   [`GalaxyUiEvent::SystemOnline`] ONLY on an actual offline -> online
-///   flip, or [`GalaxyUiEvent::SystemOffline`] ONLY on an actual
-///   online -> offline flip.  Steady-state repeats emit NOTHING (30 s
-///   periodic probes stay quiet on the UI).
-/// * Returns the previous online state (for callers that need it).
+/// * Stamps both liveness columns via [`touch_discovered_liveness`], then
+///   emits [`GalaxyUiEvent::SystemOnline`] ONLY when the previous state was
+///   anything other than `Some(true)` and the new answer is online, or
+///   [`GalaxyUiEvent::SystemOffline`] ONLY when the previous state was
+///   anything other than `Some(false)` and the new answer is offline.
+///   Steady-state repeats emit NOTHING (30 s periodic probes stay quiet
+///   on the UI — and an unprobed `None -> Some(true)` first probe DOES
+///   announce `SystemOnline`, TC-032-005/006).
+/// * Returns `Some(event)` when a transition was emitted (the same event
+///   already sent on `galaxy_events`), `None` on a steady-state repeat —
+///   TC-032-006 steps 2 and 4 return `None` while still advancing
+///   `last_probed_at`.
 /// * Side effects: writes `discovered_systems`; sends on `galaxy_events`.
 pub fn apply_liveness_transition(
     conn: &Connection,
@@ -1661,23 +1801,27 @@ pub fn apply_liveness_transition(
     system_id: &str,
     online: bool,
     now_ms: i64,
-) -> AnyhowResult<bool> {
-    let was_online = touch_discovered_liveness(conn, system_id, online, now_ms)?;
-    match (was_online, online) {
-        (false, true) => {
-            let _ = galaxy_events.send(GalaxyUiEvent::SystemOnline {
-                system_id: system_id.to_string(),
-            });
-        }
-        (true, false) => {
-            let _ = galaxy_events.send(GalaxyUiEvent::SystemOffline {
-                system_id: system_id.to_string(),
-            });
-        }
+) -> AnyhowResult<Option<GalaxyUiEvent>> {
+    let previous = touch_discovered_liveness(conn, system_id, online, now_ms)?;
+    let event = match (previous, online) {
+        // Any prior state other than already-online, answering online:
+        // an online transition (includes the unprobed None -> true flip).
+        (prev, true) if prev != Some(true) => Some(GalaxyUiEvent::SystemOnline {
+            system_id: system_id.to_string(),
+        }),
+        // Any prior state other than already-offline, answering offline:
+        // an offline transition (includes the unprobed None -> false flip,
+        // TC-032-005 step 4).
+        (prev, false) if prev != Some(false) => Some(GalaxyUiEvent::SystemOffline {
+            system_id: system_id.to_string(),
+        }),
         // Steady state: zero events (Minor #1 fix).
-        _ => {}
+        _ => None,
+    };
+    if let Some(ev) = &event {
+        let _ = galaxy_events.send(ev.clone());
     }
-    Ok(was_online)
+    Ok(event)
 }
 
 #[cfg(test)]
@@ -1820,7 +1964,7 @@ mod tests {
     }
 
     fn memory_db() -> Connection {
-        init_db(":memory:").expect("fresh in-memory db at schema v7")
+        init_db(":memory:").expect("fresh in-memory db at schema v8")
     }
 
     /// Assert that a mutated announcement — RE-SIGNED by the (malicious)
@@ -2758,7 +2902,8 @@ mod tests {
         let mut rx = bus.subscribe();
         let system_id = "f00d".repeat(8);
 
-        // Seed a discovered row (start OFFLINE: last_seen_online_at NULL).
+        // Seed a discovered row (start UNPROBED: both liveness columns NULL —
+        // the 3-state None epistemic base, SE #1715 TC-032-006).
         let host_pk = crate::crypto::shake256(b"r2-m15b-host", 32);
         let record = DiscoveredSystemRecord {
             system_id: system_id.clone(),
@@ -2786,6 +2931,9 @@ mod tests {
             announce_signature: vec![0u8; 64],
             first_discovered_at: 1,
             last_seen_online_at: None,
+            origin_created_at: 1,
+            origin_is_live_ceremony: false,
+            last_probed_at: None,
         };
         upsert_discovered_system(&conn, &record).expect("seed");
 
@@ -2821,5 +2969,547 @@ mod tests {
             events += 1;
         }
         assert_eq!(events, 0, "steady-state offline probes must emit ZERO events");
+    }
+
+    // =========================================================================
+    // #30 (SE Run #1715, Chunk 1) — SyncCatalog signed-payload preservation
+    // and startup self-heal (TC-030-003/004/005).
+    // =========================================================================
+
+    /// Minimal `discovered_systems` row seed via raw SQL (keeps tamper/
+    /// self-heal fixtures independent of the production upsert).
+    fn seed_discovered_row_raw(
+        conn: &Connection,
+        system_id: &str,
+        announce_ts: i64,
+        announce_signature: Vec<u8>,
+        origin_created_at: i64,
+        origin_is_live_ceremony: bool,
+    ) {
+        conn.execute(
+            "INSERT INTO discovered_systems
+             (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome,
+              spectral_class, orbital_slots, metallicity, x, y, z, arm_index, galactic_radius,
+              cert_strength, certificate_json, provider_pubkeys_json,
+              announce_timestamp, announce_signature, first_discovered_at,
+              origin_created_at, origin_is_live_ceremony)
+             VALUES (?1, 'RawStar', 'fallow', 'raw-peer', x'00', x'00', x'00',
+                     'G', 5, 0.0, 0.0, 0.0, 0.0, 0, 0.0,
+                     'weak', '{}', '[]', ?2, ?3, 1,
+                     ?4, ?5)",
+            rusqlite::params![
+                system_id,
+                announce_ts,
+                announce_signature,
+                origin_created_at,
+                origin_is_live_ceremony as i64
+            ],
+        )
+        .unwrap();
+    }
+
+    /// TC-030-003: `SyncCatalog` round-trips preserve the SIGNED
+    /// `created_at`/`is_live_ceremony` verbatim across a strictly distinct
+    /// store time (`t_store = t_sign + 150`), and newer re-upserts update
+    /// the origin fields while preserving liveness history.
+    #[test]
+    fn tc_030_003_sync_catalog_signed_payload_round_trip_distinct_timestamps() {
+        let (host_sk, host_pk) = keypair_from_label("tc-030-003-host");
+        let providers = [provider("tc-030-003-provider", 0)];
+        let t_sign = 1_750_000_000i64;
+        // WHY strictly distinct from t_sign: a t_store == t_sign fixture
+        // would pass even under the old first_discovered_at proxy — the
+        // +150 s skew is what kills it.
+        let t_store = t_sign + 150;
+        let conn = memory_db();
+
+        // ann_false: created_at == t_sign, is_live_ceremony = false.
+        let mut ann_false = build_valid_announcement(
+            &host_sk,
+            &host_pk,
+            "Steadfast",
+            "fallow",
+            crate::crypto::shake256(b"tc-030-003-genome-false", 128),
+            vec![0x11u8; 16],
+            &providers,
+            t_sign,
+            None,
+        );
+        ann_false.created_at = t_sign;
+        sign_galaxy_announcement(&host_sk, &mut ann_false).expect("re-sign ann_false");
+
+        // ann_true: created_at = t_sign - 42 (distinct from announce time),
+        // is_live_ceremony = true.
+        let mut ann_true = build_valid_announcement(
+            &host_sk,
+            &host_pk,
+            "Ceremonia",
+            "homestar",
+            crate::crypto::shake256(b"tc-030-003-genome-true", 128),
+            vec![0x22u8; 16],
+            &providers,
+            t_sign,
+            None,
+        );
+        ann_true.created_at = t_sign - 42;
+        ann_true.is_live_ceremony = true;
+        sign_galaxy_announcement(&host_sk, &mut ann_true).expect("re-sign ann_true");
+
+        // Sanity: both verify before storage.
+        assert!(verify_galaxy_announcement(&ann_false, &[], &[]).is_ok());
+        assert!(verify_galaxy_announcement(&ann_true, &[], &[]).is_ok());
+
+        // Ingest both at the strictly distinct store time.
+        for ann in [&ann_false, &ann_true] {
+            let verification =
+                verify_galaxy_announcement(ann, &[], &[]).expect("verifies pre-store");
+            let record = DiscoveredSystemRecord::from_verified_announcement(
+                ann,
+                &verification.cert_strength,
+                t_store,
+            )
+            .expect("record builds");
+            assert!(upsert_discovered_system(&conn, &record).expect("upsert"));
+        }
+
+        // Outcome 1: EVERY round-tripped announcement re-verifies, with the
+        // exact signed fields preserved (created_at != first_discovered_at).
+        let reconstructed = catalog_announcements(&conn).expect("catalog");
+        assert_eq!(reconstructed.len(), 2);
+        for ann in &reconstructed {
+            verify_galaxy_announcement(ann, &[], &[])
+                .expect("round-tripped announcement must re-verify 100%");
+        }
+        let f = reconstructed
+            .iter()
+            .find(|a| a.system_id == ann_false.system_id)
+            .expect("ann_false round-trips");
+        assert_eq!(f.created_at, t_sign);
+        assert!(!f.is_live_ceremony);
+        let t = reconstructed
+            .iter()
+            .find(|a| a.system_id == ann_true.system_id)
+            .expect("ann_true round-trips");
+        assert_eq!(t.created_at, t_sign - 42);
+        assert!(t.is_live_ceremony);
+        assert_ne!(
+            t.created_at, t_store,
+            "created_at must differ from first_discovered_at (the old proxy would store {t_store})"
+        );
+
+        // Outcome 2: a newer verified re-announcement updates the origin
+        // fields while PRESERVING first_discovered_at and liveness history.
+        let probe_ms = 1_750_000_160_000i64;
+        touch_discovered_liveness(&conn, &ann_true.system_id, true, probe_ms)
+            .expect("simulate a prior online probe");
+        let mut newer = ann_true.clone();
+        newer.announce_timestamp = t_sign + 200;
+        newer.is_live_ceremony = false;
+        newer.created_at = t_sign + 100; // a newer commit time rides the update
+        sign_galaxy_announcement(&host_sk, &mut newer).expect("re-sign newer");
+        let verification =
+            verify_galaxy_announcement(&newer, &[], &[]).expect("newer verifies");
+        let newer_record = DiscoveredSystemRecord::from_verified_announcement(
+            &newer,
+            &verification.cert_strength,
+            t_store + 300,
+        )
+        .expect("record builds");
+        assert!(
+            upsert_discovered_system(&conn, &newer_record).expect("upsert newer"),
+            "the newer announcement must win the monotonic guard"
+        );
+        let row = load_discovered_system(&conn, &newer.system_id)
+            .expect("load")
+            .expect("row exists");
+        // Origin fields updated to the newer verified announcement...
+        assert_eq!(row.origin_created_at, t_sign + 100);
+        assert!(!row.origin_is_live_ceremony);
+        // ...while discovery time and liveness history stay intact.
+        assert_eq!(row.first_discovered_at, t_store);
+        assert_eq!(row.last_seen_online_at, Some(probe_ms));
+        assert_eq!(row.last_probed_at, Some(probe_ms));
+        // And the updated row STILL re-verifies through the catalog.
+        for ann in catalog_announcements(&conn).expect("catalog") {
+            verify_galaxy_announcement(&ann, &[], &[])
+                .expect("post-update round-trip must re-verify");
+        }
+    }
+
+    /// TC-030-004: adversarial tamper rejection — any post-storage mutation
+    /// of the SIGNED fields (or the signature itself) is caught by
+    /// `verify_galaxy_announcement()` on the reconstructed catalog.
+    #[test]
+    fn tc_030_004_adversarial_tamper_rejection_on_reconstructed_catalog() {
+        let (host_sk, host_pk) = keypair_from_label("tc-030-004-host");
+        let providers = [provider("tc-030-004-provider", 0)];
+        let t_sign = 1_750_000_000i64;
+        let t_store = t_sign + 150;
+        let conn = memory_db();
+
+        let mut ann = build_valid_announcement(
+            &host_sk,
+            &host_pk,
+            "Tamperguard",
+            "homestar",
+            crate::crypto::shake256(b"tc-030-004-genome", 128),
+            vec![0x33u8; 16],
+            &providers,
+            t_sign,
+            None,
+        );
+        ann.created_at = t_sign - 7;
+        ann.is_live_ceremony = true;
+        sign_galaxy_announcement(&host_sk, &mut ann).expect("sign");
+        let verification = verify_galaxy_announcement(&ann, &[], &[]).expect("verifies");
+        let record =
+            DiscoveredSystemRecord::from_verified_announcement(&ann, &verification.cert_strength, t_store)
+                .expect("record");
+        assert!(upsert_discovered_system(&conn, &record).expect("upsert"));
+        // Baseline: the untampered row round-trips and re-verifies.
+        for a in catalog_announcements(&conn).expect("catalog") {
+            verify_galaxy_announcement(&a, &[], &[]).expect("baseline must verify");
+        }
+
+        let target_id = ann.system_id.clone();
+        let verify_target = |conn: &Connection| -> bool {
+            let reconstructed = catalog_announcements(conn).expect("catalog");
+            let target = reconstructed
+                .iter()
+                .find(|a| a.system_id == target_id)
+                .expect("row present");
+            verify_galaxy_announcement(target, &[], &[]).is_ok()
+        };
+
+        // Tamper 1: mutate origin_created_at by +1 second.
+        conn.execute(
+            "UPDATE discovered_systems SET origin_created_at = origin_created_at + 1
+             WHERE system_id = ?1",
+            [&target_id],
+        )
+        .unwrap();
+        assert!(!verify_target(&conn), "+1 s origin_created_at tamper must fail verify");
+        conn.execute(
+            "UPDATE discovered_systems SET origin_created_at = origin_created_at - 1
+             WHERE system_id = ?1",
+            [&target_id],
+        )
+        .unwrap();
+        assert!(verify_target(&conn), "restore must verify again");
+
+        // Tamper 2: flip origin_is_live_ceremony without re-signing.
+        conn.execute(
+            "UPDATE discovered_systems SET origin_is_live_ceremony = 1 - origin_is_live_ceremony
+             WHERE system_id = ?1",
+            [&target_id],
+        )
+        .unwrap();
+        assert!(!verify_target(&conn), "ceremony-flag flip tamper must fail verify");
+        conn.execute(
+            "UPDATE discovered_systems SET origin_is_live_ceremony = 1 - origin_is_live_ceremony
+             WHERE system_id = ?1",
+            [&target_id],
+        )
+        .unwrap();
+
+        // Tamper 3: flip 1 bit in the stored announce_signature.
+        let stored = load_discovered_system(&conn, &target_id)
+            .expect("load")
+            .expect("row");
+        let mut flipped = stored.announce_signature.clone();
+        flipped[0] ^= 0x01;
+        conn.execute(
+            "UPDATE discovered_systems SET announce_signature = ?2 WHERE system_id = ?1",
+            rusqlite::params![target_id, flipped],
+        )
+        .unwrap();
+        assert!(!verify_target(&conn), "signature bit-flip tamper must fail verify");
+        conn.execute(
+            "UPDATE discovered_systems SET announce_signature = ?2 WHERE system_id = ?1",
+            rusqlite::params![target_id, stored.announce_signature],
+        )
+        .unwrap();
+
+        // Tamper 4: a forged announcement whose created_at was overwritten
+        // with first_discovered_at while keeping the original signature
+        // (the exact v7 proxy shape) — verify rejects it directly.
+        let mut forged = ann.clone();
+        forged.created_at = t_store; // == first_discovered_at
+        // host_signature intentionally NOT re-signed.
+        let err = verify_galaxy_announcement(&forged, &[], &[])
+            .expect_err("the created_at overwrite must invalidate the signature");
+        assert!(
+            format!("{err}").contains("host_signature is invalid"),
+            "error should name the signature gate: {err}"
+        );
+    }
+
+    /// TC-030-005: startup local self-heal — `local_committed_announcements`
+    /// resolves the authoritative created_at (certificate row / preserved
+    /// origin) and beats same-second AND future-skewed stale rows with a
+    /// monotonic announce_timestamp, so the startup upsert overwrites them
+    /// unconditionally and the catalog verifies cleanly.
+    #[test]
+    fn tc_030_005_startup_local_self_heal_overwrites_stale_v7_rows() {
+        use crate::daemon::identity::NodeIdentity;
+
+        let identity = NodeIdentity::generate().expect("identity");
+        let host_pk = crate::daemon::entropy::pubkey_from_identity(&identity).expect("host pk");
+        let host_sk = crate::daemon::entropy::secret_from_identity(&identity).expect("host sk");
+        let host_pk_arr: [u8; 32] = host_pk;
+        let host_peer_id = peer_id_from_ed25519_pubkey(&host_pk).expect("host peer id");
+        let trusted = vec![host_peer_id.clone()];
+        let conn = memory_db();
+        let now_unix = 1_750_000_000i64;
+
+        // --- Local homestar system + a valid genesis certificate whose
+        //     created_at is the authoritative commit time.
+        let homestar_genome = crate::crypto::shake256(b"tc-030-005-homestar-genome", 128);
+        let homestar_nonce = vec![0x44u8; 16];
+        // The certificate must be owned by the identity's key (host ==
+        // genesis) so the startup announcement verifies: the node
+        // self-signature is the identity's secret; the entropy provider
+        // is a distinct non-self key.
+        let (provider_sk, provider_pk) = keypair_from_label("tc-030-005-provider");
+        let cert = build_certificate(
+            &homestar_genome,
+            &homestar_nonce,
+            &host_sk,
+            &host_pk_arr,
+            &[((provider_sk, provider_pk), 0u32, 1_700_000_000u64)],
+        );
+        let homestar_system_id = derive_system_id(&homestar_genome, &host_pk_arr);
+        let homestar_row_id: i64 = {
+            conn.execute(
+                "INSERT INTO systems
+                 (name, star_genome, entropy_pool, node_pubkey, nonce, status)
+                 VALUES ('HearthStar', ?1, ?2, ?3, ?4, 'homestar')",
+                rusqlite::params![
+                    homestar_genome,
+                    vec![0u8; 48],
+                    host_pk.to_vec(),
+                    homestar_nonce
+                ],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let cert_created_at = 1_700_000_050i64;
+        {
+            use crate::storage::ProviderEntry;
+            let entries: Vec<ProviderEntry> = cert
+                .verification_signatures
+                .iter()
+                .zip(cert.provider_pubkeys.iter())
+                .map(|(sig, pk)| ProviderEntry {
+                    provider_pubkey: pk.clone(),
+                    provider_index: sig.provider_index,
+                    genome_hash: sig.genome_hash.clone(),
+                    verification_signature: Some(sig.signature.clone()),
+                    verified_at: Some(sig.timestamp as i64),
+                })
+                .collect();
+            crate::storage::store_genesis_certificate(
+                &conn,
+                homestar_row_id,
+                &cert.genome,
+                &cert.nonce,
+                &cert.node_pubkey,
+                Some(&cert.node_signature),
+                "weak",
+                cert_created_at,
+                &entries,
+            )
+            .expect("store certificate");
+        }
+
+        // --- Local galactic_seed system (cert-less; preimage-proof shape).
+        let seed_pool = crate::crypto::shake256(b"tc-030-005-seed-pool", 48);
+        let seed_nonce = vec![0x55u8; 16];
+        let seed_genome = entropy::compute_star_genome(&seed_pool, &host_pk_arr, &seed_nonce);
+        let seed_system_id = derive_system_id(&seed_genome, &host_pk_arr);
+        conn.execute(
+            "INSERT INTO systems
+             (name, star_genome, entropy_pool, node_pubkey, nonce, status)
+             VALUES ('SeedGate', ?1, ?2, ?3, ?4, 'galactic_seed')",
+            rusqlite::params![seed_genome, seed_pool, host_pk.to_vec(), seed_nonce],
+        )
+        .unwrap();
+
+        // --- Stale pre-v8 local rows: same-second (homestar) and
+        //     future-skewed (seed), both with corrupt signatures.
+        seed_discovered_row_raw(
+            &conn,
+            &homestar_system_id,
+            now_unix, // same-second stale row
+            vec![0xA5u8; 64], // corrupt/mismatched signature
+            0,
+            false,
+        );
+        seed_discovered_row_raw(
+            &conn,
+            &seed_system_id,
+            now_unix + 60, // future-skewed stale row
+            vec![0x5Au8; 64],
+            1_700_000_010, // preserved origin — the seed's created_at source
+            false,
+        );
+
+        // Input: the startup self-heal pass.
+        let announcements =
+            local_committed_announcements(&conn, &identity, now_unix).expect("local sync");
+        assert_eq!(announcements.len(), 2, "both committed systems must sync");
+
+        let homestar_ann = announcements
+            .iter()
+            .find(|a| a.system_id == homestar_system_id)
+            .expect("homestar announcement");
+        let seed_ann = announcements
+            .iter()
+            .find(|a| a.system_id == seed_system_id)
+            .expect("seed announcement");
+
+        // Outcome 1: homestar created_at sourced from
+        // genesis_certificates.created_at (not now_unix, not
+        // first_discovered_at).
+        assert_eq!(homestar_ann.created_at, cert_created_at);
+        // Outcome 2: seed created_at preserved from the existing
+        // origin_created_at.
+        assert_eq!(seed_ann.created_at, 1_700_000_010);
+        // Outcome 3: strictly monotonic announce_timestamps + non-ceremony.
+        assert_eq!(homestar_ann.announce_timestamp, now_unix + 1, "must beat the same-second stale row");
+        assert_eq!(seed_ann.announce_timestamp, now_unix + 61, "must beat the future-skewed stale row");
+        assert!(!homestar_ann.is_live_ceremony);
+        assert!(!seed_ann.is_live_ceremony);
+        // Both fresh signatures verify (the seed needs the bootstrap list).
+        verify_galaxy_announcement(homestar_ann, &trusted, &[])
+            .expect("homestar self-announcement verifies");
+        verify_galaxy_announcement(seed_ann, &trusted, &[])
+            .expect("seed self-announcement verifies");
+
+        // Outcome 4: the startup ingest unconditionally overwrites both
+        // stale rows and the catalog verifies 100%.
+        for ann in &announcements {
+            let verification =
+                verify_galaxy_announcement(ann, &trusted, &[]).expect("verifies");
+            let record = DiscoveredSystemRecord::from_verified_announcement(
+                ann,
+                &verification.cert_strength,
+                now_unix + 5,
+            )
+            .expect("record");
+            assert!(
+                upsert_discovered_system(&conn, &record).expect("upsert"),
+                "the monotonic self-heal row must overwrite the stale row"
+            );
+        }
+        let catalog = catalog_announcements(&conn).expect("catalog");
+        assert_eq!(catalog.len(), 2);
+        for ann in &catalog {
+            verify_galaxy_announcement(ann, &trusted, &[])
+                .expect("self-healed catalog must verify 100%");
+        }
+        // The stale signatures are gone.
+        let row = load_discovered_system(&conn, &homestar_system_id)
+            .expect("load")
+            .expect("row");
+        assert_eq!(row.announce_signature, homestar_ann.host_signature);
+    }
+
+    /// TC-032-006: `apply_liveness_transition` steady-state idempotency —
+    /// transitions emit exactly one event; steady-state repeats return
+    /// `None` (zero duplicate WS broadcasts) while still advancing
+    /// `last_probed_at`.
+    #[test]
+    fn tc_032_006_apply_liveness_transition_steady_state_idempotency() {
+        let conn = memory_db();
+        let bus = galaxy_event_bus();
+        let mut rx = bus.subscribe();
+        let system_id = "e0e0".repeat(8);
+
+        // Seed an UNPROBED row (both liveness columns NULL).
+        let host_pk = crate::crypto::shake256(b"tc-032-006-host", 32);
+        let record = DiscoveredSystemRecord {
+            system_id: system_id.clone(),
+            name: "IdemStar".to_string(),
+            status: "fallow".to_string(),
+            host_peer_id: "tc-032-006-host-peer".to_string(),
+            host_node_pubkey: host_pk.clone(),
+            genesis_pubkey: host_pk.clone(),
+            star_genome: crate::crypto::shake256(b"tc-032-006-genome", 128),
+            spectral_class: "G".to_string(),
+            orbital_slots: 5,
+            metallicity: 0.0,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            arm_index: 0,
+            galactic_radius: 10.0,
+            homeworld_name: None,
+            homeworld_orbital_index: None,
+            species_name: None,
+            cert_strength: "weak".to_string(),
+            certificate_json: "{}".to_string(),
+            provider_pubkeys_json: "[]".to_string(),
+            announce_timestamp: 1,
+            announce_signature: vec![0u8; 64],
+            first_discovered_at: 1,
+            last_seen_online_at: None,
+            origin_created_at: 1,
+            origin_is_live_ceremony: false,
+            last_probed_at: None,
+        };
+        upsert_discovered_system(&conn, &record).expect("seed");
+
+        let drain = |rx: &mut tokio::sync::broadcast::Receiver<GalaxyUiEvent>| -> usize {
+            let mut events = 0;
+            while let Ok(_ev) = rx.try_recv() {
+                events += 1;
+            }
+            events
+        };
+        let liveness = |conn: &Connection| -> (Option<i64>, Option<i64>) {
+            conn.query_row(
+                "SELECT last_seen_online_at, last_probed_at FROM discovered_systems
+                 WHERE system_id = ?1",
+                [&system_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        // Step 1: None -> true emits exactly one SystemOnline.
+        let ev = apply_liveness_transition(&conn, &bus, &system_id, true, 1_000)
+            .expect("t1");
+        assert_eq!(
+            ev,
+            Some(GalaxyUiEvent::SystemOnline { system_id: system_id.clone() })
+        );
+        assert_eq!(drain(&mut rx), 1, "the None -> true flip emits exactly ONE event");
+
+        // Step 2: steady-state true returns None (zero events) while STILL
+        // advancing last_probed_at and last_seen_online_at.
+        let ev = apply_liveness_transition(&conn, &bus, &system_id, true, 2_000)
+            .expect("t2");
+        assert_eq!(ev, None, "steady-state online must return None");
+        assert_eq!(drain(&mut rx), 0, "steady-state online must emit ZERO events");
+        assert_eq!(liveness(&conn), (Some(2_000), Some(2_000)));
+
+        // Step 3: true -> false emits exactly one SystemOffline.
+        let ev = apply_liveness_transition(&conn, &bus, &system_id, false, 3_000)
+            .expect("t3");
+        assert_eq!(
+            ev,
+            Some(GalaxyUiEvent::SystemOffline { system_id: system_id.clone() })
+        );
+        assert_eq!(drain(&mut rx), 1, "the true -> false flip emits exactly ONE event");
+
+        // Step 4: steady-state false returns None; last_probed_at advances
+        // to t4 while last_seen_online_at stays NULL.
+        let ev = apply_liveness_transition(&conn, &bus, &system_id, false, 4_000)
+            .expect("t4");
+        assert_eq!(ev, None, "steady-state offline must return None");
+        assert_eq!(drain(&mut rx), 0, "steady-state offline must emit ZERO events");
+        assert_eq!(liveness(&conn), (None, Some(4_000)));
     }
 }

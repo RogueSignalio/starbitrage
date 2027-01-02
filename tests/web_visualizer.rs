@@ -568,9 +568,14 @@ fn tc_016_034_strict_in_universe_negative_plumbing_audit() {
         ("kademlia", "UI banned"),
         ("multiaddr", "UI banned"),
     ];
+    // RE-BASELINED (SE #1715, #29/TC-029-005): the file list now covers
+    // the two new embedded assets — `web/galaxy.html` (the dedicated
+    // visualizer route) and `web/landing.js` (the landing controller).
     let files = [
         "DESIGN.md",
         "web/index.html",
+        "web/galaxy.html",
+        "web/landing.js",
         "web/styles.css",
         "web/math.js",
         "web/app.js",
@@ -753,8 +758,12 @@ fn tc_16_028_fix_api_ui_seam_end_to_end() {
         .enable_all()
         .build()
         .expect("rt");
+    // RE-BASELINED (SE #1715, #32): spawn_server takes the local PeerId
+    // for the WebState defense-in-depth rule — here it is the seeded
+    // system's own host identity, so the row projects `online: true`.
+    let local_peer_id = identity.peer_id.to_string();
     let mut handle = rt
-        .block_on(web::spawn_server(&web_cfg, db, bus))
+        .block_on(web::spawn_server(&web_cfg, db, bus, local_peer_id))
         .expect("spawn");
     let addr = handle.local_addr;
     drop(handle.take_probe_rx());

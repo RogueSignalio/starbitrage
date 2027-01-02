@@ -1355,11 +1355,19 @@ async fn run() -> Result<()> {
     // Startup sync: every locally-committed system (homestar / fallow /
     // galactic_seed) enters `discovered_systems` so the catalog served to
     // peers and the (Chunk 3) API includes this node's own systems.
+    // #30/#32 (SE Run #1715): the fresh monotonic signatures self-heal any
+    // stale pre-v8 local rows, and each local system is stamped online
+    // immediately.  #30 (TC-030-007 row 2): startup sync NEVER fires
+    // ceremony beams — the systems were born before this boot.
     {
         let announcements = match db.lock() {
             Ok(conn) => {
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
                 let r = starbitrage::daemon::galaxy::local_committed_announcements(
-                    &conn, &identity,
+                    &conn, &identity, now_unix,
                 );
                 match r {
                     Ok(a) => a,
@@ -1373,11 +1381,12 @@ async fn run() -> Result<()> {
         };
         let count = announcements.len();
         for announcement in &announcements {
-            let _ = ingest_galaxy_announcement(
+            let _ = ingest_local_announcement(
                 announcement,
                 &db,
                 &galaxy_events,
                 &trusted_bootstrap_peer_ids,
+                false,
             );
         }
         tracing::info!(count, "Galaxy startup sync complete");
@@ -1397,6 +1406,10 @@ async fn run() -> Result<()> {
             &cfg.web,
             db_for_web,
             galaxy_events.clone(),
+            // #32 (SE Run #1715): the local PeerId powers the WebState
+            // defense-in-depth rule — rows hosted by this daemon always
+            // resolve `online: true` (never serialized in any JSON).
+            identity.peer_id.to_string(),
         )
         .await
         {
@@ -1524,11 +1537,16 @@ async fn run() -> Result<()> {
                             );
                         }
                         // The local UI celebrates its own ceremony too.
-                        let _ = ingest_galaxy_announcement(
+                        // #30/#32 (SE Run #1715): the outbox drain IS the
+                        // live birth path — ceremony beams fire (TC-030-007
+                        // row 4) and the local host is stamped online
+                        // immediately (#32).
+                        let _ = ingest_local_announcement(
                             &announcement,
                             &db,
                             &galaxy_events,
                             &trusted_bootstrap_peer_ids,
+                            true,
                         );
                     }
                 }
@@ -5527,15 +5545,31 @@ fn trusted_bootstrap_peer_ids(cfg: &Config, identity: &NodeIdentity) -> Vec<Stri
     ids
 }
 
-/// #16: verify + ingest one inbound announcement; on a NEW (or strictly
-/// newer) system, emit the local `GenesisCeremony` UI event.  Returns the
+/// #16/#30 (SE Run #1715): verify + ingest one inbound announcement; on a
+/// NEW (or strictly newer) system, emit the local `GenesisCeremony` UI
+/// event — but ONLY on the LIVE birth paths.  Returns the
 /// `inserted_or_updated` flag (the caller forwards 1 hop only when true —
 /// TC-016-018's deduplicated gossip).
+///
+/// * Ceremony-beam decision table (TC-030-007): the beam fires iff
+///   `emit_ceremony_events && announcement.is_live_ceremony &&
+///   inserted_or_updated`.  Call sites:
+///   - Startup local sync (`local_committed_announcements`) — `false`:
+///     the systems were born before this boot; re-syncing must not
+///     replay birth beams (row 2).
+///   - `GalaxyResponse::CatalogPage` bulk catch-up — `false`: a peer's
+///     historical catalog page must never fire beams, even when the
+///     stored rows carry `is_live_ceremony == true` (row 1 — the rows
+///     still upsert with `origin_is_live_ceremony = 1` so downstream
+///     peers verify their signatures).
+///   - Inbound `GalaxyRequest::AnnounceSystem` live gossip — `true`
+///     (row 3) and local `galaxy_outbox` ceremony drain — `true` (row 4).
 fn ingest_galaxy_announcement(
     announcement: &starbitrage::daemon::galaxy::GalaxySystemAnnouncement,
     db: &Arc<Mutex<rusqlite::Connection>>,
     galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
     trusted_bootstrap_peer_ids: &[String],
+    emit_ceremony_events: bool,
 ) -> bool {
     use starbitrage::daemon::galaxy::{
         upsert_discovered_system, verify_galaxy_announcement, DiscoveredSystemRecord,
@@ -5581,7 +5615,7 @@ fn ingest_galaxy_announcement(
             }
         }
     };
-    if inserted_or_updated {
+    if inserted_or_updated && emit_ceremony_events && announcement.is_live_ceremony {
         // AC5: resolve the provider stars for the ceremony beams.  The
         // newborn star's coordinates are a pure function of
         // (star_genome, genesis_pubkey); the providers are resolved by
@@ -5620,6 +5654,52 @@ fn ingest_galaxy_announcement(
                 .map(|p: ProviderSystemPosition| p)
                 .collect(),
         });
+    }
+    inserted_or_updated
+}
+
+/// #32 (SE Run #1715): ingest one LOCAL self-announcement (the startup
+/// sync and the `galaxy_outbox` ceremony drain) and immediately stamp the
+/// local host online.
+///
+/// * Purpose: a system hosted by THIS daemon is online by definition —
+///   without the immediate stamp, `/api/v1/galaxy` briefly reported the
+///   local node's own freshly committed systems as `online: false` (the
+///   exact #32 defect).  Shared by both local paths (and by the tests) so
+///   the stamping behavior is exercised through the production code path.
+/// * Inputs: `emit_ceremony_events` — the startup sync passes `false`
+///   (TC-030-007 row 2), the outbox drain passes `true` (row 4: the local
+///   UI celebrates its own ceremony).
+/// * Returns: the `inserted_or_updated` flag from the ingest.
+/// * Side effects: writes `discovered_systems` liveness via
+///   [`touch_discovered_liveness`] (`last_seen_online_at` AND
+///   `last_probed_at` = now) — idempotent, safe even when the upsert
+///   was a no-op.
+fn ingest_local_announcement(
+    announcement: &starbitrage::daemon::galaxy::GalaxySystemAnnouncement,
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    galaxy_events: &starbitrage::daemon::galaxy::GalaxyEventBus,
+    trusted_bootstrap_peer_ids: &[String],
+    emit_ceremony_events: bool,
+) -> bool {
+    let inserted_or_updated = ingest_galaxy_announcement(
+        announcement,
+        db,
+        galaxy_events,
+        trusted_bootstrap_peer_ids,
+        emit_ceremony_events,
+    );
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    if let Ok(conn) = db.lock() {
+        let _ = starbitrage::daemon::galaxy::touch_discovered_liveness(
+            &conn,
+            &announcement.system_id,
+            true,
+            now_ms,
+        );
     }
     inserted_or_updated
 }
@@ -5920,6 +6000,9 @@ fn handle_galaxy_event(
                         db,
                         galaxy_events,
                         trusted_bootstrap_peer_ids,
+                        // Live gossip: a freshly broadcast birth DOES fire
+                        // the ceremony beam (TC-030-007 row 3).
+                        true,
                     );
                     if forged {
                         // Only cryptographic forgeries are hard peer errors
@@ -5967,6 +6050,12 @@ fn handle_galaxy_event(
                             db,
                             galaxy_events,
                             trusted_bootstrap_peer_ids,
+                            // Bulk SyncCatalog catch-up: NEVER fire birth
+                            // beams for historical rows, even when they
+                            // carry is_live_ceremony == true (TC-030-007
+                            // row 1 — the rows still upsert, so downstream
+                            // peers verify their signatures).
+                            false,
                         );
                     }
                     // Follow the cursor until the catalog is drained.
@@ -10088,11 +10177,21 @@ fn rpc_genesis_keep(
     // verify, upsert (monotonic guard), emit their own GenesisCeremony UI
     // event with resolved provider-star coordinates, and forward exactly
     // one hop (replays terminate in the upsert guard).
+    // #30 (SE Run #1715, TC-030-006): `local_committed_announcements` now
+    // resolves the authoritative created_at (the certificate row's commit
+    // time) and a monotonic announce_timestamp; the keep bumps past the
+    // startup-sync value and flags the live ceremony BEFORE re-signing —
+    // both fields are signed material, so a same-second keep always beats
+    // any prior row.
     {
         // NOTE(db-lock): `conn` is ALREADY held for the whole fn — reuse it.
         // Re-locking `db` here would deadlock the same thread on the Mutex.
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         let announcement = starbitrage::daemon::galaxy::local_committed_announcements(
-            &conn, identity,
+            &conn, identity, now_unix,
         )
         .ok()
         .and_then(|mut anns| {
@@ -10101,11 +10200,11 @@ fn rpc_genesis_keep(
         });
         if let Some(mut announcement) = announcement {
             announcement.is_live_ceremony = true;
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            announcement.announce_timestamp = now_unix;
+            // WHY max(now, ts + 1): beats the value just computed for the
+            // startup-sync row in the same second, and any prior row
+            // regardless of clock skew (TC-030-006 outcome 1).
+            announcement.announce_timestamp =
+                now_unix.max(announcement.announce_timestamp + 1);
             if let Ok(secret) = starbitrage::daemon::entropy::secret_from_identity(identity) {
                 if starbitrage::daemon::galaxy::sign_galaxy_announcement(
                     &secret,
@@ -10963,6 +11062,532 @@ mod tests {
             result.get("warning").is_none(),
             "keep response must NOT include 'warning' for provisional or higher certificate strength"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // #30 / #32 (SE Run #1715, Chunk 1): rpc_genesis_keep monotonic live
+    // ceremony (TC-030-006), ceremony-beam suppression decision table
+    // (TC-030-007), and startup local online stamping (TC-032-001).
+    // -------------------------------------------------------------------------
+
+    /// TC-030-006 fixture: a cryptographically valid 1-provider
+    /// `GenesisCertificate` for `genome` owned by `node_identity`.  The
+    /// provider attestation and the node self-signature are RAW Ed25519
+    /// over the canonical entropy payloads (`entropy::sign_with_identity`
+    /// signs the raw payload with no domain separation — exactly what
+    /// `verify_genesis_certificate` checks).
+    fn tc030_valid_cert(
+        node_identity: &starbitrage::daemon::identity::NodeIdentity,
+        provider_identity: &starbitrage::daemon::identity::NodeIdentity,
+        genome: &[u8],
+        nonce: &[u8],
+    ) -> starbitrage::daemon::entropy::GenesisCertificate {
+        use starbitrage::daemon::entropy::{
+            build_certificate_signed_payload, build_verification_signed_payload,
+            VerificationSignatureData,
+        };
+
+        let node_pubkey =
+            starbitrage::daemon::entropy::pubkey_from_identity(node_identity).expect("node pk");
+        let provider_pubkey =
+            starbitrage::daemon::entropy::pubkey_from_identity(provider_identity)
+                .expect("provider pk");
+        let genome_hash = starbitrage::daemon::entropy::sha256_bytes(genome);
+        let timestamp = 1_700_000_000u64;
+        let provider_index = 0u32;
+        let verification_payload = build_verification_signed_payload(
+            &genome_hash,
+            &node_pubkey,
+            &provider_pubkey,
+            provider_index,
+            timestamp,
+        );
+        let provider_sig = starbitrage::daemon::entropy::sign_with_identity(
+            provider_identity,
+            &verification_payload,
+        )
+        .expect("provider signs");
+        let verification_signatures = vec![VerificationSignatureData {
+            genome_hash: genome_hash.clone(),
+            node_pubkey: node_pubkey.to_vec(),
+            provider_pubkey: provider_pubkey.to_vec(),
+            provider_index,
+            timestamp,
+            signature: provider_sig,
+        }];
+        let provider_pubkeys = vec![provider_pubkey.to_vec()];
+        let cert_payload = build_certificate_signed_payload(
+            genome,
+            nonce,
+            &provider_pubkeys,
+            &verification_signatures,
+        );
+        let node_signature =
+            starbitrage::daemon::entropy::sign_with_identity(node_identity, &cert_payload)
+                .expect("node self-signs");
+        starbitrage::daemon::entropy::GenesisCertificate {
+            genome: genome.to_vec(),
+            nonce: nonce.to_vec(),
+            node_pubkey: node_pubkey.to_vec(),
+            provider_pubkeys,
+            verification_signatures,
+            node_signature,
+            strength: starbitrage::daemon::entropy::CertStrength::Weak,
+        }
+    }
+
+    /// Shared #30/#32 fixture: store an identity-owned CANDIDATE system (host
+    /// == genesis, so the self-announcement verifies) plus a valid genesis
+    /// certificate with `created_at = 1_700_000_123`.  Returns
+    /// (systems row id, derived system_id).
+    fn tc030_seed_local_candidate(
+        db: &Arc<Mutex<rusqlite::Connection>>,
+        identity: &starbitrage::daemon::identity::NodeIdentity,
+        provider_identity: &starbitrage::daemon::identity::NodeIdentity,
+        name: &str,
+    ) -> (i64, String) {
+        use starbitrage::daemon::galaxy;
+        use starbitrage::genesis::generate_system_from_inputs;
+        use starbitrage::storage::{store_genesis_certificate, store_system_with_status};
+
+        let host_pk =
+            starbitrage::daemon::entropy::pubkey_from_identity(identity).expect("host pk");
+        let system = generate_system_from_inputs(
+            name,
+            &starbitrage::crypto::shake256(format!("tc030-pool-{name}").as_bytes(), 48),
+            &host_pk,
+            format!("tc030-nonce-{name}").as_bytes(),
+        );
+        let system_row_id = {
+            let conn = db.lock().unwrap();
+            store_system_with_status(&conn, &system, "candidate").expect("store candidate")
+        };
+        let cert = tc030_valid_cert(
+            identity,
+            provider_identity,
+            &system.star.raw_genome,
+            &system.nonce,
+        );
+        {
+            let entries = vec![starbitrage::storage::ProviderEntry {
+                provider_pubkey: cert.provider_pubkeys[0].clone(),
+                provider_index: cert.verification_signatures[0].provider_index,
+                genome_hash: cert.verification_signatures[0].genome_hash.clone(),
+                verification_signature: Some(
+                    cert.verification_signatures[0].signature.clone(),
+                ),
+                verified_at: Some(1_700_000_000),
+            }];
+            let conn = db.lock().unwrap();
+            store_genesis_certificate(
+                &conn,
+                system_row_id,
+                &cert.genome,
+                &cert.nonce,
+                &cert.node_pubkey,
+                Some(&cert.node_signature),
+                "weak",
+                1_700_000_123,
+                &entries,
+            )
+            .expect("store certificate");
+        }
+        let system_id = galaxy::derive_system_id(&system.star.raw_genome, &host_pk);
+        (system_row_id, system_id)
+    }
+
+    /// TC-030-006: `rpc_genesis_keep` against a pre-existing row at the exact
+    /// current second queues a strictly monotonic LIVE-ceremony announcement
+    /// whose `created_at` is the certificate row's commit time; draining the
+    /// outbox through the production path overwrites the stale row, stamps
+    /// the local host online (#32), and the catalog preserves
+    /// `is_live_ceremony == true` with a verifying signature.
+    #[test]
+    fn tc_030_006_rpc_genesis_keep_same_second_monotonic_live_ceremony() {
+        use starbitrage::daemon::galaxy;
+
+        let db_conn = init_db(":memory:").expect("v8 db");
+        let db: Arc<Mutex<rusqlite::Connection>> = Arc::new(Mutex::new(db_conn));
+
+        let identity =
+            starbitrage::daemon::identity::NodeIdentity::generate().expect("identity");
+        let provider_identity =
+            starbitrage::daemon::identity::NodeIdentity::generate().expect("provider identity");
+
+        let (system_row_id, system_id) =
+            tc030_seed_local_candidate(&db, &identity, &provider_identity, "Aurelia");
+
+        // A pre-existing discovered_systems row at the CURRENT second
+        // (simulating a fast keep/re-commit racing the clock).
+        let prev_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO discovered_systems
+                 (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome,
+                  spectral_class, orbital_slots, metallicity, x, y, z, arm_index, galactic_radius,
+                  cert_strength, certificate_json, provider_pubkeys_json,
+                  announce_timestamp, announce_signature, first_discovered_at)
+                 VALUES (?1, 'Aurelia', 'homestar', 'stale-peer', x'00', x'00', x'00',
+                         'G', 5, 0.0, 0.0, 0.0, 0.0, 0, 0.0,
+                         'weak', '{}', '[]', ?2, x'00', 1)",
+                rusqlite::params![system_id, prev_ts],
+            )
+            .expect("seed stale same-second row");
+        }
+
+        // Input: keep the candidate.
+        let params = serde_json::json!({ "id": system_row_id, "name": "Aurelia" });
+        let mut outbox = std::collections::VecDeque::new();
+        super::rpc_genesis_keep(&db, &params, "homestar", &identity, &mut outbox)
+            .expect("rpc_genesis_keep must succeed");
+
+        // Outcome 1: exactly one live ceremony, strictly monotonic,
+        // certificate-sourced created_at, and a verifying signature.
+        assert_eq!(outbox.len(), 1, "the keep queues exactly one ceremony");
+        let announcement = outbox.front().expect("ceremony announcement");
+        assert!(announcement.is_live_ceremony, "the keep is a live ceremony");
+        assert!(
+            announcement.announce_timestamp >= prev_ts + 1,
+            "same-second keep must beat the prior row: ts={} prev={}",
+            announcement.announce_timestamp,
+            prev_ts
+        );
+        assert_eq!(
+            announcement.created_at, 1_700_000_123,
+            "created_at must equal genesis_certificates.created_at"
+        );
+        galaxy::verify_galaxy_announcement(announcement, &[], &[])
+            .expect("the queued live ceremony must verify");
+
+        // Outcome 2: draining the outbox (the production ticker's exact
+        // call) overwrites the stale row without being dropped.
+        let events = galaxy::galaxy_event_bus();
+        let trusted: Vec<String> = Vec::new();
+        let drained = outbox.into_iter().next().expect("drain");
+        let inserted =
+            super::ingest_local_announcement(&drained, &db, &events, &trusted, true);
+        assert!(
+            inserted,
+            "the monotonic ceremony must overwrite the same-second stale row"
+        );
+
+        // #32 (TC-032-001 Path A): the local drain stamps online immediately.
+        {
+            let conn = db.lock().unwrap();
+            let (seen, probed): (Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT last_seen_online_at, last_probed_at FROM discovered_systems
+                     WHERE system_id = ?1",
+                    [&system_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(
+                seen.is_some(),
+                "#32: the local keep must stamp last_seen_online_at immediately"
+            );
+            assert!(
+                probed.is_some(),
+                "#32: the local keep must stamp last_probed_at immediately"
+            );
+        }
+
+        // Outcome 3: the catalog preserves the live-ceremony flag and
+        // re-verifies cleanly.
+        {
+            let conn = db.lock().unwrap();
+            let catalog = galaxy::catalog_announcements(&conn).expect("catalog");
+            let row = catalog
+                .iter()
+                .find(|a| a.system_id == system_id)
+                .expect("row present");
+            assert!(
+                row.is_live_ceremony,
+                "the catalog preserves is_live_ceremony == true"
+            );
+            galaxy::verify_galaxy_announcement(row, &[], &[])
+                .expect("the cataloged ceremony must verify");
+        }
+    }
+
+    /// TC-030-007 fixture: a fully valid, host-signed announcement for a
+    /// fallow system with a 1-provider certificate.  Deterministic in
+    /// `name`, so a re-call with the same name and timestamp replays the
+    /// SAME system_id (the row-6 duplicate-replay input).
+    fn tc030_valid_announcement(
+        identity: &starbitrage::daemon::identity::NodeIdentity,
+        provider_identity: &starbitrage::daemon::identity::NodeIdentity,
+        name: &str,
+        announce_timestamp: i64,
+        is_live_ceremony: bool,
+    ) -> starbitrage::daemon::galaxy::GalaxySystemAnnouncement {
+        use starbitrage::daemon::galaxy::{
+            self, GalaxySystemAnnouncement, SystemLegitimacyProof,
+        };
+
+        let host_pk =
+            starbitrage::daemon::entropy::pubkey_from_identity(identity).expect("host pk");
+        let host_sk =
+            starbitrage::daemon::entropy::secret_from_identity(identity).expect("host sk");
+        let genome =
+            starbitrage::crypto::shake256(format!("tc030-007-genome-{name}").as_bytes(), 128);
+        let nonce = format!("tc030-007-nonce-{name}").into_bytes();
+        let cert = tc030_valid_cert(identity, provider_identity, &genome, &nonce);
+        let mut announcement = GalaxySystemAnnouncement {
+            system_id: galaxy::derive_system_id(&genome, &host_pk),
+            name: name.to_string(),
+            status: "fallow".to_string(),
+            host_peer_id: galaxy::peer_id_from_ed25519_pubkey(&host_pk).expect("peer"),
+            host_node_pubkey: host_pk,
+            genesis_pubkey: host_pk,
+            star_genome: genome,
+            homeworld_name: None,
+            homeworld_orbital_index: None,
+            species_name: None,
+            created_at: 1_700_000_234,
+            announce_timestamp,
+            is_live_ceremony,
+            proof: SystemLegitimacyProof::Certificate(cert),
+            host_signature: Vec::new(),
+        };
+        galaxy::sign_galaxy_announcement(&host_sk, &mut announcement).expect("host signs");
+        announcement
+    }
+
+    /// TC-030-007: the birth-beam (`GenesisCeremony` UI event) suppression
+    /// decision table — bulk `SyncCatalog` catch-up and startup sync never
+    /// fire beams even for `is_live_ceremony == true` rows (which still
+    /// upsert with `origin_is_live_ceremony = 1`), live gossip and the
+    /// local outbox drain fire exactly one beam each, non-ceremonies and
+    /// stale replays fire none — plus the TC-030-004 ingest-boundary leg:
+    /// a forged `created_at` (original signature) is never accepted.
+    #[test]
+    fn tc_030_007_ceremony_beam_suppression_decision_table() {
+        use starbitrage::daemon::galaxy::{self, GalaxyUiEvent};
+
+        let db_conn = init_db(":memory:").expect("v8 db");
+        let db: Arc<Mutex<rusqlite::Connection>> = Arc::new(Mutex::new(db_conn));
+        let identity =
+            starbitrage::daemon::identity::NodeIdentity::generate().expect("identity");
+        let provider_identity =
+            starbitrage::daemon::identity::NodeIdentity::generate().expect("provider");
+        let events = galaxy::galaxy_event_bus();
+        let mut rx = events.subscribe();
+        let trusted: Vec<String> = Vec::new();
+
+        // Count GenesisCeremony events since the last drain.
+        let count_ceremonies =
+            |rx: &mut tokio::sync::broadcast::Receiver<GalaxyUiEvent>| -> usize {
+                let mut n = 0;
+                while let Ok(ev) = rx.try_recv() {
+                    if matches!(ev, GalaxyUiEvent::GenesisCeremony { .. }) {
+                        n += 1;
+                    }
+                }
+                n
+            };
+
+        // Rows 1 + 2 (emit=false: CatalogPage catch-up AND startup local
+        // sync share this gate): a live ceremony row upserts with ZERO
+        // beams — but the flag still lands in storage so downstream peers
+        // verify its signature (row 1's outcome).
+        let ann_live = tc030_valid_announcement(
+            &identity, &provider_identity, "Beacon", 1_700_000_300, true,
+        );
+        assert!(super::ingest_galaxy_announcement(
+            &ann_live, &db, &events, &trusted, false,
+        ));
+        assert_eq!(
+            count_ceremonies(&mut rx),
+            0,
+            "rows 1+2: bulk catch-up and startup sync must suppress beams"
+        );
+        {
+            let conn = db.lock().unwrap();
+            let flag: i64 = conn
+                .query_row(
+                    "SELECT origin_is_live_ceremony FROM discovered_systems
+                     WHERE system_id = ?1",
+                    [&ann_live.system_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                flag, 1,
+                "row 1 outcome: the suppressed page row still stores the live-ceremony flag"
+            );
+        }
+
+        // Row 5: emit=true but is_live_ceremony=false: zero beams.
+        let ann_plain = tc030_valid_announcement(
+            &identity, &provider_identity, "Quietstar", 1_700_000_301, false,
+        );
+        assert!(super::ingest_galaxy_announcement(
+            &ann_plain, &db, &events, &trusted, true,
+        ));
+        assert_eq!(
+            count_ceremonies(&mut rx),
+            0,
+            "row 5: non-ceremony announcements never beam"
+        );
+
+        // Row 3 (live AnnounceSystem gossip): exactly one beam.
+        let ann_gossip = tc030_valid_announcement(
+            &identity, &provider_identity, "Herald", 1_700_000_302, true,
+        );
+        assert!(super::ingest_galaxy_announcement(
+            &ann_gossip, &db, &events, &trusted, true,
+        ));
+        assert_eq!(
+            count_ceremonies(&mut rx),
+            1,
+            "row 3: live gossip fires exactly ONE birth beam"
+        );
+
+        // Row 4 (local galaxy_outbox drain via rpc_genesis_keep): exactly
+        // one beam.
+        let ann_outbox = tc030_valid_announcement(
+            &identity, &provider_identity, "Firebirth", 1_700_000_303, true,
+        );
+        assert!(super::ingest_local_announcement(
+            &ann_outbox, &db, &events, &trusted, true,
+        ));
+        assert_eq!(
+            count_ceremonies(&mut rx),
+            1,
+            "row 4: the local outbox drain fires exactly ONE birth beam"
+        );
+
+        // Row 6: duplicate replay (equal announce_timestamp): no-op, zero
+        // beams.  WHY a rebuilt equal fixture: same deterministic genome +
+        // name + timestamp → same system_id and equal (not newer) ts.
+        let replay = tc030_valid_announcement(
+            &identity, &provider_identity, "Herald", 1_700_000_302, true,
+        );
+        assert_eq!(replay.system_id, ann_gossip.system_id);
+        assert!(!super::ingest_galaxy_announcement(
+            &replay, &db, &events, &trusted, true,
+        ));
+        assert_eq!(
+            count_ceremonies(&mut rx),
+            0,
+            "row 6: stale/equal replays fire ZERO beams"
+        );
+
+        // TC-030-004 ingest-boundary leg: an announcement whose created_at
+        // was overwritten AFTER signing (the old v7 proxy shape) is
+        // rejected at the ingest boundary — zero rows accepted.
+        let mut forged = tc030_valid_announcement(
+            &identity, &provider_identity, "Ghostwrite", 1_700_000_304, false,
+        );
+        forged.created_at = 1_700_000_999; // tampered AFTER the signature
+        assert!(!super::ingest_galaxy_announcement(
+            &forged, &db, &events, &trusted, true,
+        ));
+        let n: i64 = {
+            let conn = db.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM discovered_systems WHERE name = 'Ghostwrite'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(n, 0, "zero tampered announcements accepted by ingest");
+    }
+
+    /// TC-032-001 (daemon side, Path B): the startup local-sync sequence
+    /// stamps the local node's own committed systems `online: true`
+    /// immediately — zero /clock probes involved.  (Path A — rpc_genesis_keep
+    /// + outbox drain — is asserted in tc_030_006; the HTTP API reflection
+    /// is asserted in web::tests::tc_032_002.)
+    #[test]
+    fn tc_032_001_startup_sync_stamps_local_systems_online() {
+        use starbitrage::daemon::galaxy;
+
+        let db_conn = init_db(":memory:").expect("v8 db");
+        let db: Arc<Mutex<rusqlite::Connection>> = Arc::new(Mutex::new(db_conn));
+        let identity =
+            starbitrage::daemon::identity::NodeIdentity::generate().expect("identity");
+        let provider_identity =
+            starbitrage::daemon::identity::NodeIdentity::generate().expect("provider");
+
+        // A committed local homestar with NO discovered row yet and NULL
+        // liveness stamps — the Path B precondition.
+        let (system_row_id, system_id) =
+            tc030_seed_local_candidate(&db, &identity, &provider_identity, "Hearthlight");
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE systems SET status = 'homestar' WHERE id = ?1",
+                [system_row_id],
+            )
+            .expect("commit the seeded candidate");
+        }
+
+        // The production startup sequence: fresh monotonic self-signatures,
+        // then ingest_local_announcement(emit=false) per announcement.
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let announcements = {
+            let conn = db.lock().unwrap();
+            galaxy::local_committed_announcements(&conn, &identity, now_unix)
+                .expect("startup local sync")
+        };
+        assert_eq!(announcements.len(), 1, "the committed homestar syncs");
+        let events = galaxy::galaxy_event_bus();
+        let mut rx = events.subscribe();
+        for ann in &announcements {
+            assert!(!ann.is_live_ceremony, "startup sync is never a ceremony");
+            assert!(
+                super::ingest_local_announcement(ann, &db, &events, &[], false),
+                "the startup self-heal row must insert"
+            );
+        }
+
+        // Outcome 1 (Path B): both liveness stamps land immediately, with
+        // zero probes dispatched (no /clock involved at all).
+        {
+            let conn = db.lock().unwrap();
+            let (seen, probed): (Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT last_seen_online_at, last_probed_at FROM discovered_systems
+                     WHERE system_id = ?1",
+                    [&system_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(seen.is_some(), "last_seen_online_at stamped at startup");
+            assert!(probed.is_some(), "last_probed_at stamped at startup");
+        }
+
+        // Startup sync emits ZERO ceremony beams (TC-030-007 row 2,
+        // re-asserted at the daemon-path level).
+        let mut ceremonies = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, galaxy::GalaxyUiEvent::GenesisCeremony { .. }) {
+                ceremonies += 1;
+            }
+        }
+        assert_eq!(ceremonies, 0, "startup sync never fires ceremony beams");
+
+        // And the self-healed catalog row verifies.
+        {
+            let conn = db.lock().unwrap();
+            let catalog = galaxy::catalog_announcements(&conn).expect("catalog");
+            let row = catalog
+                .iter()
+                .find(|a| a.system_id == system_id)
+                .expect("row present");
+            galaxy::verify_galaxy_announcement(row, &[], &[])
+                .expect("the startup-synced row must verify");
+        }
     }
 
     // -------------------------------------------------------------------------
