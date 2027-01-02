@@ -113,7 +113,7 @@ See [`ARCH_DAEMON.md` §5](ARCH_DAEMON.md#5-peer-reputation-signed-identity--enc
 - **Genesis re-attestation** (`src/storage/attestation.rs`): unreachable genesis-certificate owners get `re_attest_timeout_secs` (default 7 days) to re-attest before the certificate is marked `unverified-stale` — marked rows are never deleted and can clear back to verified in place.
 - **Dynamic `max_peers` + capacity controller** (`src/daemon/bandwidth.rs`, `src/daemon/peers.rs`, issues #89 U6, #96): `max_peers` in config is now a static ceiling only; the live cap is derived by the `CapacityController` — a hard ceiling from `budget_mbps` when configured, or periodic probing (persisted to `<data_dir>/capacity.json`) when not — and `prune_to_cap()` disconnects surplus peers **only when over the live cap**, pruning ordinary peers first, then auto-favored, then user favorites, respecting `rotating_slots` and `active_defer_secs`. The derived cap can never fall below the floor `min(max_peers, max(10, rotating_slots + 1))` (new optional override: `capacity_min_peers`), and cold-starts at `max(min(max_peers, 50), floor)` when no `capacity.json` exists. Congestion is detected once per `capacity_health_window_secs` (default 30, new key) from timeouts and keep-alive RTT inflation only — ordinary dial failures and self-inflicted `ResponseOmission`s (`RateLimitedProtocol::{Announce, Handshake, AppKeepalive}` — #93, #96, #122, alongside solicited keep-alive `Pong` exemption from inbound rate limiting) never count, and at most one ceiling-lowering step happens per window. The ceiling recovers by probing upward on both the budgeted and unbudgeted paths. A persisted v1 `capacity.json` has its ceiling dropped and its level floored in memory on every load; the file is rewritten as v2 only on the controller's next save. See `ARCH_DAEMON.md` §5.5 for the full mechanism.
 - **Scope-matched address filtering** (`src/daemon/addr_filter.rs`, issues #96, #111, #113): addresses learned from remote peers are classified by `AddrScope`. Loopback, unspecified, link-local, and multicast addresses are never stored or gossiped; `Private`/CGNAT/ULA/Docker addresses — including RFC 2544 benchmarking space `198.18.0.0/15` (#113) — are stored and gossiped **only** over `Private`-scoped LAN connections (stripped on public nodes and public-relayed links), while RFC 5737 documentation blocks remain `Public`, and Kademlia accepts only non-relayed `Public`/`Dns` addresses. `identify::Config` sets `with_cache_size(0)` to close libp2p-identify's unfiltered cache backdoor. See `ARCH_DAEMON.md` §2.5a.
-- **SQLite schema migrations** (`src/storage/migrate.rs`): versioned, transactional, `user_version`-tracked migrations with a pre-migration online backup (`{db}.pre-v{N}`) via rusqlite's backup API. Distinct from the pre-existing TOML config migration (`src/daemon/migration.rs`). Current schema version is **7** (v5→v6 added the `sighting_ledger` table, issue #92; v6→v7 added the `discovered_systems` galaxy-map catalog + indexes, issue #16).
+- **SQLite schema migrations** (`src/storage/migrate.rs`): versioned, transactional, `user_version`-tracked migrations with a pre-migration online backup (`{db}.pre-v{N}`) via rusqlite's backup API. Distinct from the pre-existing TOML config migration (`src/daemon/migration.rs`). Current schema version is **8** (v5→v6 added the `sighting_ledger` table, issue #92; v6→v7 added the `discovered_systems` galaxy-map catalog + indexes, issue #16; v7→v8 added `origin_created_at`, `origin_is_live_ceremony`, and `last_probed_at` to `discovered_systems`, issue #30).
 - **Encrypted node keystore** (`src/daemon/keystore.rs`, `src/daemon/passphrase.rs`): `node_keyfile.json` is Argon2id (64 MiB, t=3, p=4) + XChaCha20-Poly1305 encrypted (preserving existing `PeerId`s across `v0.8.0 → v0.9.x`, #112 A2); `sbd` requires a passphrase (systemd credential, `STARBITRAGE_KEYSTORE_PASSPHRASE_FILE`, `STARBITRAGE_KEYSTORE_PASSPHRASE`, or TTY prompt, with silent `observable_passphrase_file()` permission probing) unless `--master-secret` / `STARBITRAGE_MASTER_SECRET` (#124) is used (#120 3A: legacy spellings are never consulted). The species keyfile described in SPEC §7.10 is not yet implemented.
 - **Unified wire protocol (1.0.0 hard cutover at v0.9.0 / issue #112; minor bump to `"1.1.0"` at v0.10.0 / issue #16 with `MIN_PROTOCOL_VERSION` staying `"1.0.0"`)**: all `/starbitrage/*` stream IDs are versionless (superseding 0.8.0's `"3.0.0"` and 0.6.0–0.7.1's `"2.0.0"`); cross-major peers receive `Reject(UPGRADE_REQUIRED, "1.0.0")`. All nodes must upgrade together.
 
@@ -295,8 +295,8 @@ starbitrage/
 │   │   ├── bandwidth.rs   — CapacityController, dynamic max_peers cap, congestion probing (Issues #85, #89, #96)
 │   │   ├── handshake.rs   — Handshake, Announce, and Reachability (/starbitrage/reachability) codecs
 │   │   ├── protocol.rs    — Unified protocol 1.1.0 wire types, reachability payloads, framing, signed Announce (#112, #16)
-│   │   ├── galaxy.rs     — Galaxy map: system ids, announcements, /starbitrage/{galaxy,system} verification + persistence (#16)
-│   │   ├── web.rs        — Read-only HTTP + WS visualizer server (axum 0.8) (#16)
+│   │   ├── galaxy.rs     — Galaxy map: system ids, signed origin preservation, 3-state liveness, /starbitrage/{galaxy,system} (#16, #30, #32)
+│   │   ├── web.rs        — Read-only HTTP + WS observatory server (axum 0.8): `/` landing, `/galaxy` visualizer, 3-state liveness (#16, #29, #32, #33)
 │   │   ├── keepalive.rs   — Per-ConnectionId standing vs. relayed keep-alive + AppKeepAlive/Disconnect codecs (#107)
 │   │   └── entropy.rs     — Network entropy exchange & genesis certificates (Phase 4)
 │   ├── genesis/          — Star system genesis engine
@@ -305,14 +305,14 @@ starbitrage/
 │   ├── scoring/          — Habitability + resource scoring
 │   ├── naming/           — Star/planet naming
 │   ├── storage/          — SQLite storage layer
-│   │   ├── migrate.rs        — Schema migrations v0..v7 (`discovered_systems`) + online backup via PRAGMA user_version (Issues #83, #92, #16)
+│   │   ├── migrate.rs        — Schema migrations v0..v8 (`discovered_systems`) + online backup via PRAGMA user_version (Issues #83, #92, #16, #30)
 │   │   ├── attestation.rs    — Genesis certificate re-attestation / stale marking (Issues #80, #112)
 │   │   └── rotation_store.rs — Key rotation record persistence (`key_rotations.json`, Issue #80)
 │   └── display/          — Output formatting
 ├── sb/                   — `sb` game CLI workspace member
 ├── examples/             — Standalone examples (`find_galactic_center`, `seed_system`)
 ├── tests/                — Rust & shell integration tests
-├── web/                  — Zero-bundler Star System Visualizer UI (`index.html`, `styles.css`, `math.js`, `app.js`, `favicon.svg`) (#16)
+├── web/                  — Zero-bundler Observatory UI (`index.html`, `galaxy.html`, `landing.js`, `styles.css`, `math.js`, `app.js`, `favicon.svg`) (#16, #29)
 ├── design_specs/         — Formal design documents
 ├── ARCH_DAEMON.md        — Detailed daemon architecture
 ├── CHANGELOG.md          — Release history

@@ -3,7 +3,7 @@
 *Design document for all interfaces in the Starbitrage game system*
 
 **Version:** 0.10 (updated for implemented v0.10.1 — Issues #29/#32/#33 observatory landing page at `GET /`, dedicated `GET /galaxy` visualizer route with `#system=` deep links and mobile-first touch/camera HUD, 3-state `online: true|false|null` on-demand liveness REST contract, SQLite schema v8 signed-payload preservation columns; v0.10.0 — Issue #16 Star System Visualizer: read-only [web] HTTP+WS server, wire 1.1.0 minor bump with 1.0.0 floor, SQLite schema v7 discovered_systems; prior: v0.9.2 — Issue #120 clean-slate public cutover: Galactic Center `starbitrage.roguesignal.io` (same PeerId) + public repo `RogueSignalio/starbitrage`, #128 deterministic keepalive re-seed; v0.9.1 polish: #125 last_connection_type & null disconnected connection_type, #108 startup prune peer retention; #112 Starbitrage rebrand & unified protocol 1.0.0, #119 data-dir PID default, #116/#117 NAT & relay fixes)
-**Last Updated:** 2026-12-26
+**Last Updated:** 2027-01-02
 
 ---
 

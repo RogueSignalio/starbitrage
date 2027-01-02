@@ -80,11 +80,11 @@ cd starbitrage-0.10.1
 ./install.sh -y
 ```
 
-### Star System Visualizer
+### Observatory Landing Page & Star System Visualizer
 
-The daemon ships a built-in, strictly read-only HTTP + WebSocket star system
-visualizer (see `DESIGN.md` for the design system).  It is disabled by
-default:
+The daemon ships a built-in, strictly read-only HTTP + WebSocket observatory
+(landing page at `/` and 4-tier Star System Visualizer at `/galaxy`; see
+`DESIGN.md` for the design system).  It is disabled by default:
 
 ```toml
 [web]
@@ -98,7 +98,7 @@ sbd --web                        # enable with the configured address
 sbd --web-listen 127.0.0.1:8080  # override the bind address (implies --web)
 ```
 
-Open `http://127.0.0.1:8080/` in a browser.  For standalone `web/`
+Open `http://127.0.0.1:8080/` for the landing page or `http://127.0.0.1:8080/galaxy` for the Galactic Map (`#system=<32-hex>` deep links are shareable).  For standalone `web/`
 deployments served from another origin, set `cors_origins` to the viewer
 origin and load the UI with `?backend=https://<daemon-host>` (only
 `http`/`https` schemes are accepted).
@@ -158,7 +158,7 @@ origin and load the UI with `?backend=https://<daemon-host>` (only
       `1.0.0`). SQLite performs an additive `v7 → v8` migration on the
       `discovered_systems` catalog (preserving signed `SyncCatalog` payload
       fields and adding the liveness probe timestamp, with an automatic
-      pre-migration online backup), the daemon re-announces local systems
+      `.pre-v7` online backup), the daemon re-announces local systems
       with self-healed signatures on first start, and existing `peers.json`,
       encrypted `node_keyfile.json`, `config.toml`, and database files load
       unchanged. `./install.sh` upgrades in place without touching user

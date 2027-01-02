@@ -142,8 +142,9 @@ One camera transform (`cx`, `cy`, zoom, per-tier bounds) drives every tier —
 no tier hardcodes the viewport center:
 
 - **Pan:** primary-button mouse drag or single-finger touch drag (a `>= 6px`
-  threshold separates a pan from a click on desktop, `> 10px` cancels a
-  touch long-press).
+  threshold separates a pan from a click on desktop; touch pans arm at
+  `>= 12px` so short taps with `< 12px` drift still drill down, while
+  `> 10px` cancels a touch long-press).
 - **Focal-point zoom:** wheel zoom anchors on the cursor; pinch-zoom
   anchors on the live two-finger midpoint (`+`/`−` buttons anchor on the
   viewport center); the world coordinate under the focal point stays
@@ -158,8 +159,8 @@ no tier hardcodes the viewport center:
   finger), `>= 22px` touch hit halos, zero-jump `2 -> 1` finger-lift
   re-anchoring, `pointercancel` recovery, and `contextmenu` suppression on
   the canvas. Keyboard: `+`/`-`/`0`/arrows pan & zoom, `Esc` dismisses the
-  tooltip or filter drawer first, then unwinds a tier — all suppressed
-  while typing in an input.
+  tooltip, filter drawer, or (at Tier 3 on `<= 720px`) an expanded event
+  log first, then unwinds a tier — all suppressed while typing in an input.
 
 ## Layout: the 4-tier HUD stack
 
@@ -186,14 +187,17 @@ breadcrumb hop — each unwinds exactly the parent tier stack; reaching
     the header on smaller viewports.
   - **Bottom edge (`#hud-bottom`, fixed, flex):** the event log collapses to
     a compact `● LIVE · LOG` status pill (`<= 720px`, expanding upward to
-    `34dvh`) beside the back + camera cluster (`◀ BACK`, `−`, `+`, `⟲`,
+    `32dvh`) beside the back + camera cluster (`◀ BACK`, `−`, `+`, `⟲`,
     `3D/2D`), every control `>= 40x40px` (44px on desktop) — a zero-collision
     width budget even at 375px. The offline `#anomaly-banner` docks below
     the header, wrapping instead of overflowing the viewport.
   - **Tier-3 survey sheet:** on `<= 720px` the survey card docks as a
     `45dvh` bottom sheet (`left: 8px; right: 8px`, sticky header with a
     close button) above the bottom dock, and the leaf close-up centers in
-    the unobstructed upper stage (`cy = H() * 0.28`).
+    the unobstructed upper stage (`cy = H() * 0.28`). Expanding the event
+    log at Tier 3 on `<= 720px` suspends `#survey` (one drawer at a time),
+    and collapsing it (toggle click or `Esc`) restores the sheet unless the
+    user explicitly closed it.
 - High-DPI: canvas backing store scales by `devicePixelRatio`; all
   telemetry rendered in CSS pixels. The canvas locks
   `touch-action: none` with overscroll containment so page gestures never

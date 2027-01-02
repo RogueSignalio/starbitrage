@@ -369,8 +369,9 @@ Endpoints: `GET /` — the Deep-Space Observatory landing page (live galaxy
 status pill, observatory pillars, copyable quick-start strip) — and
 `GET /galaxy` — the 4-tier Star System Visualizer / Galactic Map
 (`#system=<32-hex>` deep links are shareable and restore on cold boot),
-plus `/index.html`, `/galaxy.html`, `/landing.js`, and `/assets/{file}`
-aliases, and the JSON surface `/api/v1/meta`, `/api/v1/galaxy`,
+plus `/index.html` and `/galaxy.html` aliases, static assets
+(`/landing.js`, `/styles.css`, `/app.js`, `/math.js`, `/favicon.svg`, and
+`/assets/{file}`), and the JSON surface `/api/v1/meta`, `/api/v1/galaxy`,
 `/api/v1/systems/{system_id}` (with the 3-state `liveness` object:
 `online` is `true`, `false`, or `null` for never-probed systems),
 `/api/v1/systems/{system_id}/clock`, and `/ws/v1/events`.  Only `GET`
