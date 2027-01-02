@@ -616,9 +616,9 @@ fn create_discovered_systems_schema(tx: &Transaction) -> SqlResult<()> {
 /// `SyncCatalog` round-trips and carry the 3-state liveness model.
 ///
 /// * Side effects: runs [`apply_discovered_systems_v8_columns`] (the SAME
-/// helper `create_fresh_schema` uses, keeping fresh v8 and migrated
-/// v7 -> v8 databases bit-for-bit identical — TC-030-001), then inserts
-/// the version-8 audit row.
+///   helper `create_fresh_schema` uses, keeping fresh v8 and migrated
+///   v7 -> v8 databases bit-for-bit identical — TC-030-001), then inserts
+///   the version-8 audit row.
 fn migrate_v7_to_v8(tx: &Transaction) -> SqlResult<()> {
     apply_discovered_systems_v8_columns(tx)?;
 

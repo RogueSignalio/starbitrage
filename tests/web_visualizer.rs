@@ -1487,10 +1487,20 @@ const ctxStub = {{
   createLinearGradient() {{ return {{ addColorStop() {{}} }}; }},
   fillText() {{}},
 }};
+const canvasListeners = new Map();
 const canvasStub = {{
   width: 1280, height: 800,
   getContext: () => ctxStub,
-  addEventListener() {{}}, setPointerCapture() {{}}, releasePointerCapture() {{}},
+  addEventListener(type, fn) {{
+    if (!canvasListeners.has(type)) canvasListeners.set(type, []);
+    canvasListeners.get(type).push(fn);
+  }},
+  setPointerCapture() {{}}, releasePointerCapture() {{}},
+}};
+// TC-029-014 BVA driver: dispatch synthetic pointer gestures into the REAL
+// app.js pointer state machine registered on the canvas stub.
+const firePointer = (type, ev) => {{
+  for (const fn of canvasListeners.get(type) || []) fn(ev);
 }};
 
 globalThis.window = {{
@@ -1583,6 +1593,33 @@ check('deeplink-unknown-clears-hash',
   app.state.nav.tier === m.TIER.GALAXY &&
   globalThis.window.location.hash === '',
   globalThis.window.location.hash);
+
+// TC-029-014 BVA (AC4 / Step 6 QA Blocker 3): touch short-tap slop boundary.
+// An 11px-drift tap is still a TAP (drift < TOUCH_TAP_SLOP_PX = 12px) and
+// drills down to Tier 1, while a 12.5px move arms the pan anchor
+// (drift >= TOUCH_TAP_SLOP_PX) and pans WITHOUT drilling down.
+app.fitActiveTier();
+app.hitRegistryEntries().length = 0;
+app.drawGalaxy(1_798_301_000_000);
+const pTap = app.worldToScreen(sOn.position.x, sOn.position.y, sOn.position.z);
+firePointer('pointerdown', {{ pointerId: 41, pointerType: 'touch', clientX: pTap.px, clientY: pTap.py, button: 0 }});
+firePointer('pointermove', {{ pointerId: 41, pointerType: 'touch', clientX: pTap.px + 11, clientY: pTap.py }});
+firePointer('pointerup', {{ pointerId: 41, pointerType: 'touch', clientX: pTap.px + 11, clientY: pTap.py }});
+check('tc029-014-tap-11px-drills-down',
+  app.state.nav.tier === m.TIER.STAR_SYSTEM,
+  'tier=' + app.state.nav.tier);
+
+app.jumpTo(0);
+app.fitActiveTier();
+const cxBeforePan = app.state.camera.cx;
+const pPan = app.worldToScreen(sOn.position.x, sOn.position.y, sOn.position.z);
+firePointer('pointerdown', {{ pointerId: 42, pointerType: 'touch', clientX: pPan.px, clientY: pPan.py, button: 0 }});
+firePointer('pointermove', {{ pointerId: 42, pointerType: 'touch', clientX: pPan.px + 12.5, clientY: pPan.py }});
+firePointer('pointerup', {{ pointerId: 42, pointerType: 'touch', clientX: pPan.px + 12.5, clientY: pPan.py }});
+const panDxCx = Math.abs(app.state.camera.cx - cxBeforePan);
+check('tc029-014-move-12.5px-pans-not-drills',
+  app.state.nav.tier === m.TIER.GALAXY && panDxCx > 0,
+  'tier=' + app.state.nav.tier + ' panDx=' + panDxCx);
 
 // TC-029-016: Unprobed entry stays non-anomaly initially, transitions to anomaly
 // after offline `/clock`, and keeps Keplerian planets moving smoothly.

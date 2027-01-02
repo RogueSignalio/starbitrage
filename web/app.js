@@ -51,7 +51,9 @@ export function syncHomeLink() {
 const canvas = document.getElementById("orrery");
 const ctx = canvas.getContext("2d");
 
+/** Viewport width in CSS pixels (fallback `1280` when unset). */
 const W = () => window.innerWidth || 1280;
+/** Viewport height in CSS pixels (fallback `800` when unset). */
 const H = () => window.innerHeight || 800;
 
 // ---------------------------------------------------------------------------
@@ -65,6 +67,13 @@ export const SPECTRAL = {
 };
 const ANOMALY = "#6e7688";
 
+/**
+ * Resolve a spectral class token to its palette hex color.
+ *
+ * @param {string} cls Spectral class key (`'O'`..`'M'`, `'WD'`, `'NS'`, `'BH'`, `'RG'`, `'SG'`, `'BD'`).
+ * @returns {string} 6-digit hex color; class `G` fallback for unknown keys.
+ * Side effects: none.
+ */
 function spectralColor(cls) {
   return SPECTRAL[cls] || SPECTRAL.G;
 }
@@ -106,6 +115,10 @@ const state = {
   beams: [],
   filters: { query: "", spectral: "" },
   filterDrawerOpen: false,
+  // AC6: true after an explicit ✕ survey close; suppresses auto-restore of
+  // the #survey sheet when the mobile event log re-collapses. Reset on every
+  // fresh Tier-3 entry in `syncHud()`.
+  surveyDismissed: false,
   ws: null,
   wsConnected: false,
   anomaly: false,
@@ -113,6 +126,7 @@ const state = {
 
 let isRestoringHash = false;
 
+/** Display-clock "now" in Unix epoch milliseconds (slewed by the clock offset). */
 const nowMs = () => Date.now() + state.clock.displayOffsetMs;
 
 /**
@@ -221,6 +235,13 @@ export function localToScreen(lx, ly) {
   };
 }
 
+/**
+ * Resize the canvas backing store to the CSS viewport at `devicePixelRatio`.
+ *
+ * @returns {void}
+ * Side effects: mutates `canvas.width`/`canvas.height` and the 2D context
+ * transform; recomputes `state.camera.scale` via `effectiveScale()`.
+ */
 function resize() {
   const dpr = window.devicePixelRatio || 1;
   canvas.width = W() * dpr;
@@ -235,6 +256,14 @@ resize();
 // Data fetch + WebSocket telemetry stream
 // ---------------------------------------------------------------------------
 
+/**
+ * Fetch and parse a JSON API resource from the active backend origin.
+ *
+ * @param {string} path API path beginning with `/` (e.g. `/api/v1/galaxy`).
+ * @returns {Promise<any>} Parsed JSON body.
+ * @throws {Error} Non-2xx HTTP status (`"<path>: <status>"`) or network failure.
+ * Side effects: performs network I/O.
+ */
 async function fetchJson(path) {
   const base = resolveBackend().origin;
   const res = await fetch(base + path);
@@ -262,6 +291,7 @@ export async function loadAll() {
 export function connectEvents() {
   const url = M.eventSocketUrl(resolveBackend());
   let retryDelayMs = 1000;
+  /** Open (or reopen) the events socket, doubling the backoff 1s..8s on close. */
   const open = () => {
     state.ws = new WebSocket(url);
     state.ws.onopen = () => {
@@ -290,6 +320,14 @@ export function connectEvents() {
   open();
 }
 
+/**
+ * Reflect WebSocket connection state in the HUD link indicator.
+ *
+ * @param {boolean} connected `true` when `/ws/v1/events` is open.
+ * @returns {void}
+ * Side effects: mutates `state.wsConnected` and the `#link-dot`,
+ * `#link-label`, and `#event-log-compact-label` DOM text/classes.
+ */
 function setLink(connected) {
   state.wsConnected = connected;
   const dot = document.getElementById("link-dot");
@@ -302,6 +340,13 @@ function setLink(connected) {
   }
 }
 
+/**
+ * Arm or release the server-side `watch_system` telemetry subscription.
+ *
+ * @param {string | null} id 32-hex system id, or `null` to release the watch.
+ * @returns {void}
+ * Side effects: sends a JSON frame over the open WebSocket (no-op while closed).
+ */
 function watchSystem(id) {
   if (typeof WebSocket !== "undefined" && state.ws && state.ws.readyState === WebSocket.OPEN) {
     state.ws.send(JSON.stringify({ type: "watch_system", system_id: id ?? null }));
@@ -312,6 +357,15 @@ function watchSystem(id) {
 // Event handling (genesis_ceremony / system_online / system_offline / clock_sync)
 // ---------------------------------------------------------------------------
 
+/**
+ * Dispatch one server telemetry event (`welcome` / `genesis_ceremony` /
+ * `system_online` / `system_offline` / `clock_sync`) into local state.
+ *
+ * @param {{type: string, [key: string]: any}} data Parsed WS JSON payload.
+ * @returns {void}
+ * Side effects: mutates `state` (server offset, beams, liveness, anomaly),
+ * appends event-log lines, and triggers a galaxy refetch on ceremonies.
+ */
 function handleEvent(data) {
   switch (data.type) {
     case "welcome":
@@ -350,12 +404,28 @@ function handleEvent(data) {
   }
 }
 
+/**
+ * Toggle the offline-anomaly HUD state (banner + canvas desaturation).
+ *
+ * @param {boolean} on `true` to raise the anomaly banner.
+ * @returns {void}
+ * Side effects: mutates `state.anomaly`, `document.body.classList`, and
+ * `#anomaly-banner.hidden`.
+ */
 function setAnomaly(on) {
   state.anomaly = Boolean(on);
   document.body.classList.toggle("anomaly", state.anomaly);
   document.getElementById("anomaly-banner").hidden = !state.anomaly;
 }
 
+/**
+ * Prepend one formatted in-universe event line to the event log.
+ *
+ * @param {{type: string, [key: string]: any}} event Server event payload.
+ * @returns {void}
+ * Side effects: inserts a `<li>` into `#event-log-lines` and trims the list
+ * to at most 200 entries.
+ */
 function logUniverse(event) {
   const line = M.formatUniverseEvent(event);
   if (line === null) return;
@@ -372,6 +442,13 @@ function logUniverse(event) {
   }
 }
 
+/**
+ * Refetch `/api/v1/galaxy` into state after ceremony events.
+ *
+ * @returns {Promise<void>}
+ * Side effects: replaces `state.systems` / `state.systemsById`; silently
+ * keeps the last good snapshot on transient network errors.
+ */
 async function refreshGalaxy() {
   try {
     const gal = await fetchJson("/api/v1/galaxy");
@@ -386,6 +463,13 @@ async function refreshGalaxy() {
 // Navigation (4-tier, Ruling 5A / TC-016-031) & Deep-Link Hash Sync (#29)
 // ---------------------------------------------------------------------------
 
+/**
+ * Rebuild the breadcrumb trail from `state.nav.breadcrumb`.
+ *
+ * @returns {void}
+ * Side effects: replaces `#breadcrumb` innerHTML; the last hop renders as a
+ * static label, earlier hops as click-to-jump links.
+ */
 function renderBreadcrumb() {
   const nav = document.getElementById("breadcrumb");
   nav.innerHTML = "";
@@ -405,6 +489,17 @@ function renderBreadcrumb() {
   });
 }
 
+/**
+ * Open or close the Tier-0 star-search / spectral-filter drawer.
+ *
+ * The drawer only exists at Tier 0 (Galaxy): open requests at deeper tiers
+ * are clamped closed.
+ *
+ * @param {boolean} open `true` to open, `false` to close.
+ * @returns {void}
+ * Side effects: mutates `state.filterDrawerOpen`, `#filter-drawer` classes,
+ * `body.filter-drawer-open`, and the toggle's `aria-expanded`.
+ */
 function setFilterDrawer(open) {
   state.filterDrawerOpen = Boolean(open) && state.nav.tier === M.TIER.GALAXY;
   const drawer = document.getElementById("filter-drawer");
@@ -414,6 +509,17 @@ function setFilterDrawer(open) {
   btn.setAttribute?.("aria-expanded", state.filterDrawerOpen ? "true" : "false");
 }
 
+/**
+ * Mirror the current navigation state into the shareable URL hash.
+ *
+ * No-op while `restoreDeepLink` is replaying a hash (guards against echo
+ * loops). Uses `history.replaceState` so deep-link sync never pollutes the
+ * back/forward history stack.
+ *
+ * @returns {void}
+ * Side effects: may replace the URL hash with
+ * `#system=<id>[&planet=<i>][&sub=<i>][&leaf=<kind>]`.
+ */
 function syncUrlHash() {
   if (isRestoringHash) return;
   const nextHash = M.formatDeepLinkHash(
@@ -459,6 +565,13 @@ function jumpTo(i) {
   syncHud();
 }
 
+/**
+ * Unwind exactly one tier up the breadcrumb stack (◀ BACK / Esc).
+ *
+ * @returns {void}
+ * Side effects: navigation state mutation via `jumpTo` (camera reset, watch
+ * release, HUD resync).
+ */
 function upOneTier() {
   if (state.nav.breadcrumb.length >= 2) {
     jumpTo(state.nav.breadcrumb.length - 2);
@@ -555,6 +668,13 @@ export function selectSubOrbitalBody(subIdx) {
   syncHud();
 }
 
+/**
+ * Drill from Tier 2 into the Tier 3 close-up of the central planet itself.
+ *
+ * @returns {void}
+ * Side effects: mutates selection state (`leafKind = 'planet'`, sub index
+ * cleared), resets the camera, and resyncs the HUD.
+ */
 function selectCentralPlanetLeaf() {
   const planetName =
     state.nav.breadcrumb[2]?.label ??
@@ -566,6 +686,13 @@ function selectCentralPlanetLeaf() {
   syncHud();
 }
 
+/**
+ * Drill from Tier 1 into the Tier 3 close-up of the star itself.
+ *
+ * @returns {void}
+ * Side effects: mutates selection state (`leafKind = 'star'`, planet/sub
+ * selections cleared) and resyncs the HUD.
+ */
 function jumpToLeafStar() {
   state.nav = M.selectOrbitalBody(
     { ...state.nav },
@@ -642,6 +769,18 @@ export async function restoreDeepLink(hashStr) {
   }
 }
 
+/**
+ * Reconcile every HUD control with the active tier and selection.
+ *
+ * Tier 0 shows search/filter chrome; Tier 3 shows the survey sheet and hides
+ * camera zoom controls; on `<= 720px` entering Tier 3 auto-collapses the
+ * event log so only one bottom overlay occupies the stage (AC6).
+ *
+ * @returns {void}
+ * Side effects: mutates `hidden`/text/classes across `#breadcrumb`,
+ * `#filter-drawer`, `#survey`, camera buttons, and `#btn-tilt`; re-renders
+ * the survey sheet; syncs the URL hash.
+ */
 function syncHud() {
   renderBreadcrumb();
   const tier = state.nav.tier;
@@ -658,14 +797,14 @@ function syncHud() {
   }
 
   // Survey sheet/card at Tier 3 (auto-collapse mobile event log so only one
-  // bottom overlay occupies the stage on narrow viewports).
+  // bottom overlay occupies the stage on narrow viewports — AC6).
   const survey = document.getElementById("survey");
   if (isLeaf) {
+    // Entering a leaf re-arms the survey sheet: an explicit ✕ close
+    // (`state.surveyDismissed`) applied to the previous leaf visit only.
+    state.surveyDismissed = false;
     if (W() <= 720) {
-      const log = document.getElementById("event-log");
-      log.classList.add("collapsed");
-      document.getElementById("hud-bottom").classList.remove("log-expanded");
-      document.getElementById("event-log-toggle").setAttribute?.("aria-expanded", "false");
+      setEventLog(false);
     }
     survey.hidden = false;
     renderSurvey();
@@ -686,12 +825,43 @@ function syncHud() {
   syncUrlHash();
 }
 
+/**
+ * Expand or collapse the observatory event log, enforcing the AC6
+ * one-drawer-at-a-time rule: on `<= 720px` at Tier 3 an expanded `#event-log`
+ * suspends the `#survey` bottom sheet, and collapsing it restores the sheet
+ * unless the user explicitly closed it (`state.surveyDismissed`).
+ *
+ * @param {boolean} open `true` to expand the log, `false` to collapse it.
+ * @returns {void}
+ * Side effects: mutates `#event-log` / `#hud-bottom` classes, the toggle's
+ * `aria-expanded`, and `#survey.hidden` on narrow Tier-3 viewports.
+ */
+function setEventLog(open) {
+  const log = document.getElementById("event-log");
+  log.classList.toggle("collapsed", !open);
+  document.getElementById("hud-bottom").classList.toggle("log-expanded", open);
+  document.getElementById("event-log-toggle").setAttribute?.(
+    "aria-expanded",
+    open ? "true" : "false"
+  );
+  if (state.nav.tier === M.TIER.LEAF && W() <= 720) {
+    document.getElementById("survey").hidden = open ? true : state.surveyDismissed;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Data helpers
 // ---------------------------------------------------------------------------
 
 const detailCache = new Map();
 
+/**
+ * Fetch (and memoize) the full system detail payload for the watched system.
+ *
+ * @returns {Promise<object | null>} Detail payload, or `null` when no system
+ * is watched or the fetch fails (failed fetches are not memoized).
+ * Side effects: performs network I/O; caches the payload in `detailCache`.
+ */
 async function currentSystemDetail() {
   const id = state.nav.watchedSystemId;
   if (!id) return null;
@@ -705,6 +875,15 @@ async function currentSystemDetail() {
   }
 }
 
+/**
+ * Derive the display name for planet `idx`: a custom `planet:<i>` name wins,
+ * else the star name plus a Roman ordinal.
+ *
+ * @param {object} sys System detail payload.
+ * @param {number} idx Zero-based planet index.
+ * @returns {string} Display name.
+ * Side effects: none.
+ */
 function deriveName(sys, idx) {
   const custom = sys.names?.["planet:" + idx];
   if (custom) return custom;
@@ -712,6 +891,18 @@ function deriveName(sys, idx) {
   return starName + " " + roman(idx + 1);
 }
 
+/**
+ * Derive the display name for a sub-orbital body (moon or ring segment).
+ *
+ * A custom `moon:<p>:<s>` name wins; moons map to `<planet>-<letter>` and
+ * ring segments to `<planet> Ring <n+1>`; falls back to `body-<p>-<s>` when
+ * the detail payload is not cached yet.
+ *
+ * @param {number} planetIdx Zero-based planet index.
+ * @param {number} subIdx Zero-based sub-orbital index.
+ * @returns {string} Display name.
+ * Side effects: none (reads `detailCache`).
+ */
 function deriveSubName(planetIdx, subIdx) {
   const detail = detailCache.get(state.nav.watchedSystemId ?? "");
   if (detail && Number.isInteger(planetIdx) && Number.isInteger(subIdx)) {
@@ -730,6 +921,13 @@ function deriveSubName(planetIdx, subIdx) {
   return "body-" + planetIdx + "-" + subIdx;
 }
 
+/**
+ * Convert a 1-based ordinal to its Roman numeral label (`I`..`XV`, cycling).
+ *
+ * @param {number} n 1-based ordinal (values outside `1..15` cycle modulo 15).
+ * @returns {string} Roman numeral.
+ * Side effects: none.
+ */
 function roman(n) {
   const table = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
     "XI", "XII", "XIII", "XIV", "XV"];
@@ -740,8 +938,17 @@ function roman(n) {
 // Tier 0 — Galaxy
 // ---------------------------------------------------------------------------
 
+/**
+ * Precomputed 2,400-star spiral-arm starfield backdrop (seeded PRNG so the
+ * sky is stable across frames and sessions).
+ *
+ * @returns {{r: number, angle: number, mag: number}[]} Star positions with
+ * radius in light-years, angle in radians, and magnitude `0.25..1.0`.
+ * Side effects: none (module-load constant).
+ */
 const starfield = (() => {
   let seed = 0x5eed_cafe;
+  /** Next deterministic float in `[0, 1)` from the seeded xorshift PRNG. */
   const rand = () => {
     seed |= 0;
     seed = (seed + 0x6d2b79f5) | 0;
@@ -768,6 +975,15 @@ export function worldToScreen(x, y, z) {
   return { px: sc.px, py: sc.py, depth: p.depth };
 }
 
+/**
+ * Render one Tier-0 Galaxy frame: starfield, SMBH glow, system sprites,
+ * ceremony beams, and hit-shape registration.
+ *
+ * @param {number} tMs Animation clock in Unix epoch milliseconds.
+ * @returns {void}
+ * Side effects: draws to the canvas and appends circle hit shapes to the
+ * per-frame hit registry.
+ */
 function drawGalaxy(tMs) {
   ctx.fillStyle = "#03050a";
   ctx.fillRect(0, 0, W(), H());
@@ -798,6 +1014,14 @@ function drawGalaxy(tMs) {
   drawBeams(tMs);
 }
 
+/**
+ * Draw the supermassive black hole core glow at `(px, py)`.
+ *
+ * @param {number} px Canvas x in CSS pixels.
+ * @param {number} py Canvas y in CSS pixels.
+ * @returns {void}
+ * Side effects: draws to the canvas only.
+ */
 function drawSmbh(px, py) {
   const glow = ctx.createRadialGradient(px, py, 2, px, py, 22);
   glow.addColorStop(0, "rgba(179, 136, 255, 0.55)");
@@ -818,6 +1042,19 @@ function drawSmbh(px, py) {
   ctx.fill();
 }
 
+/**
+ * Draw one galaxy-tier system sprite (halo, core, binary companion, label).
+ *
+ * Only `online === false` dims to the anomaly slate; unprobed (`null`)
+ * keeps its spectral color (#33 / TC-029-015).
+ *
+ * @param {object} sys Galaxy system record.
+ * @param {number} px Canvas x in CSS pixels.
+ * @param {number} py Canvas y in CSS pixels.
+ * @param {number} tMs Animation clock in Unix epoch milliseconds.
+ * @returns {void}
+ * Side effects: draws to the canvas only.
+ */
 function drawSystemSprite(sys, px, py, tMs) {
   // #33 / TC-029-015: ONLY `online === false` dims to `--sb-anomaly`;
   // both `online === true` and `online === null` (unprobed) render in their
@@ -852,6 +1089,14 @@ function drawSystemSprite(sys, px, py, tMs) {
   }
 }
 
+/**
+ * Advance and draw the active genesis-ceremony beams for one frame.
+ *
+ * @param {number} tMs Animation clock in Unix epoch milliseconds.
+ * @returns {void}
+ * Side effects: mutates `state.beams` (steps progress, drops expired beams),
+ * draws to the canvas, and logs each beam's ceremony line once.
+ */
 function drawBeams(tMs) {
   state.beams = M.stepCeremonyBeams(state.beams, tMs, 16);
   for (const beam of state.beams) {
@@ -886,6 +1131,14 @@ function drawBeams(tMs) {
   }
 }
 
+/**
+ * Log a ceremony beam to the universe event log exactly once per beam
+ * (after 2% progress so transient beams stay silent).
+ *
+ * @param {{logged?: boolean, progress: number, name: string, newborn: number[]}} beam
+ * @returns {void}
+ * Side effects: sets `beam.logged` and appends to the event log.
+ */
 function logCeremony(beam) {
   if (beam.progress > 0.02 && !beam.logged) {
     beam.logged = true;
@@ -896,12 +1149,26 @@ function logCeremony(beam) {
   }
 }
 
+/**
+ * Compute the 1-based spiral-arm index containing a galactic position.
+ *
+ * @param {number[]} pos `[x, y, z]` position in light-years.
+ * @returns {number} Arm index `1..GALAXY_ARMS`.
+ * Side effects: none.
+ */
 function armOf(pos) {
   const angle = Math.atan2(pos[1], pos[0]);
   const sector = Math.floor(((angle / M.TAU) * M.GALAXY_ARMS + M.GALAXY_ARMS) % M.GALAXY_ARMS);
   return sector + 1;
 }
 
+/**
+ * Apply the active Tier-0 search/spectral filters to one system.
+ *
+ * @param {object} sys Galaxy system record.
+ * @returns {boolean} `true` when the system should render.
+ * Side effects: none.
+ */
 function passesFilters(sys) {
   if (state.filters.spectral && sys.spectral_class !== state.filters.spectral) return false;
   if (state.filters.query) {
@@ -911,6 +1178,14 @@ function passesFilters(sys) {
   return true;
 }
 
+/**
+ * Convert a `#rrggbb` hex color to an `rgba()` string with the given alpha.
+ *
+ * @param {string} hex 7-character hex color.
+ * @param {number} alpha Opacity in `0..1`.
+ * @returns {string} `rgba(r, g, b, a)` string.
+ * Side effects: none.
+ */
 function hexAlpha(hex, alpha) {
   const n = parseInt(hex.slice(1), 16);
   return "rgba(" + ((n >> 16) & 255) + ", " + ((n >> 8) & 255) + ", " + (n & 255) + ", " + alpha + ")";
@@ -922,10 +1197,27 @@ function hexAlpha(hex, alpha) {
 
 const AU_PX = 70;
 
+/**
+ * Log-compress an orbital radius from AU to orrery pixels:
+ * `log10(1 + max(0, rAU)) * AU_PX * 2` (monotonic for `rAU >= 0`).
+ *
+ * @param {number} rAU Orbital radius in astronomical units.
+ * @returns {number} Orrery radius in tier-local pixels.
+ * Side effects: none.
+ */
 function logAU(rAU) {
   return Math.log10(1 + Math.max(0, rAU)) * AU_PX * 2;
 }
 
+/**
+ * Render one Tier-1 Star System frame: AU rings, habitable-zone band, star
+ * (with binary companion), planet orbits, and hit-shape registration.
+ *
+ * @param {number} tMs Animation clock in Unix epoch milliseconds.
+ * @returns {Promise<void>}
+ * Side effects: draws to the canvas and appends hit shapes to the per-frame
+ * hit registry.
+ */
 async function drawStarSystem(tMs) {
   const sys = await currentSystemDetail();
   ctx.fillStyle = "#03050a";
@@ -1016,6 +1308,20 @@ async function drawStarSystem(tMs) {
   });
 }
 
+/**
+ * Draw one Tier-1 planet's Keplerian orbit path and body. Asteroid belts
+ * render as a jittered point ring instead of a solid body.
+ *
+ * @param {object} sys System detail payload (source of custom names).
+ * @param {object} p Planet record (orbital elements in AU / days / radians).
+ * @param {number} idx Zero-based planet index.
+ * @param {number} cx Star canvas x in CSS pixels.
+ * @param {number} cy Star canvas y in CSS pixels.
+ * @param {number} eff Effective tier scale multiplier (unitless).
+ * @param {number} tMs Animation clock in Unix epoch milliseconds.
+ * @returns {void}
+ * Side effects: draws to the canvas only.
+ */
 function drawPlanetOrbit(sys, p, idx, cx, cy, eff, tMs) {
   const name = deriveName(sys, idx);
   const t = state.lapsedPreview ? tMs * state.timeScale : tMs;
@@ -1092,6 +1398,16 @@ function drawPlanetOrbit(sys, p, idx, cx, cy, eff, tMs) {
 // Tier 2 — Planetary System (unified camera pan + zoom, TC-029-010..012)
 // ---------------------------------------------------------------------------
 
+/**
+ * Render one Tier-2 Planetary System frame: shaded central planet with
+ * rotation bands and axial tilt, Roche ring segments, Keplerian moons, and
+ * hit-shape registration.
+ *
+ * @param {number} tMs Animation clock in Unix epoch milliseconds.
+ * @returns {Promise<void>}
+ * Side effects: draws to the canvas and appends circle + ring hit shapes to
+ * the per-frame hit registry.
+ */
 async function drawPlanetarySystem(tMs) {
   const sys = await currentSystemDetail();
   ctx.fillStyle = "#03050a";
@@ -1201,6 +1517,14 @@ async function drawPlanetarySystem(tMs) {
 // Tier 3 — Terminal Leaf Survey Card & Close-Up Renderer (TC-029-019)
 // ---------------------------------------------------------------------------
 
+/**
+ * Rebuild the Tier-3 survey sheet (`#survey`) from the cached system
+ * detail: astrometry, elemental bars, sub-orbital body, scores, and genesis
+ * lineage.
+ *
+ * @returns {Promise<void>}
+ * Side effects: replaces `#survey` innerHTML (including the ✕ close button).
+ */
 async function renderSurvey() {
   const sys = await currentSystemDetail();
   const el = document.getElementById("survey");
@@ -1222,6 +1546,7 @@ async function renderSurvey() {
   const name = state.nav.breadcrumb[state.nav.breadcrumb.length - 1]?.label ?? sys.name;
   const scores = sys.scores || {};
   const bits = [];
+  /** Render `[label, value]` pairs as a survey `<dl>` HTML fragment. */
   const dl = (pairs) =>
     "<dl>" +
     pairs.map(([k, v]) => "<dt>" + k + "</dt><dd>" + v + "</dd>").join("") +
@@ -1298,6 +1623,13 @@ async function renderSurvey() {
   el.innerHTML = bits.join("");
 }
 
+/**
+ * Render up to 40 present elements as labeled abundance bars.
+ *
+ * @param {{present: boolean, symbol?: string, element_id?: string, abundance?: number, abundance_label?: string}[]} elements
+ * @returns {string} HTML fragment for the elemental survey list.
+ * Side effects: none.
+ */
 function renderElements(elements) {
   const shown = elements.filter((e) => e.present).slice(0, 40);
   return '<div class="elem-list">' + shown
@@ -1318,12 +1650,31 @@ function renderElements(elements) {
     .join("") + "</div>";
 }
 
+/**
+ * Escape HTML metacharacters in dynamic survey/tooltip strings.
+ *
+ * @param {*} s Value to escape (coerced to string).
+ * @returns {string} HTML-safe text.
+ * Side effects: none.
+ */
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
   );
 }
 
+/**
+ * Render the Tier-3 terminal-leaf close-up (star, planet, moon, asteroid
+ * belt, or ring segment) with its caption label.
+ *
+ * TC-029-019: on `<= 720px` the close-up centers at `cy = 0.28 * H()` in the
+ * unobstructed upper stage above the survey bottom sheet; on wider viewports
+ * it centers in the open stage left of the right-docked survey card.
+ *
+ * @param {number} tMs Animation clock in Unix epoch milliseconds.
+ * @returns {Promise<void>}
+ * Side effects: draws to the canvas only.
+ */
 async function drawLeafObject(tMs) {
   const sys = await currentSystemDetail();
   ctx.fillStyle = "#03050a";
@@ -1450,10 +1801,33 @@ const TOUCH_MIN_HALO_RADIUS_PX = 22;
 
 const hitRegistry = { entries: [] };
 
+/**
+ * Register one circular hit shape for this frame's pointer hit-testing.
+ *
+ * @param {number} mx Center canvas x in CSS pixels.
+ * @param {number} my Center canvas y in CSS pixels.
+ * @param {number} radius Hit radius in CSS pixels.
+ * @param {{kind: string, [key: string]: any}} dispatch Payload returned on hit.
+ * @returns {void}
+ * Side effects: appends to `hitRegistry.entries` (cleared each frame).
+ */
 function registerHit(mx, my, radius, dispatch) {
   hitRegistry.entries.push({ shape: "circle", mx, my, radius, dispatch });
 }
 
+/**
+ * Register one elliptical ring hit shape (Roche segment) for hit-testing.
+ *
+ * @param {number} cx Ring center canvas x in CSS pixels.
+ * @param {number} cy Ring center canvas y in CSS pixels.
+ * @param {number} rx Ring semi-major axis in CSS pixels.
+ * @param {number} ry Ring semi-minor axis in CSS pixels.
+ * @param {number} innerRatio Inner hole boundary as a fraction of the outer
+ * radius, `0..1` (exclusive lower bound).
+ * @param {{kind: string, [key: string]: any}} dispatch Payload returned on hit.
+ * @returns {void}
+ * Side effects: appends to `hitRegistry.entries` (cleared each frame).
+ */
 function registerRingHit(cx, cy, rx, ry, innerRatio, dispatch) {
   hitRegistry.entries.push({
     shape: "ring",
@@ -1466,6 +1840,20 @@ function registerRingHit(cx, cy, rx, ry, innerRatio, dispatch) {
   });
 }
 
+/**
+ * Point-in-shape test for one registered hit shape.
+ *
+ * `touchPad` widens circles to the `>= 22px` halo floor (`>= 44x44px`
+ * target) and relaxes the ring band ~10% so fingers land inside thick Roche
+ * bands; mouse keeps exact radii for precision selection (TC-029-013/014).
+ *
+ * @param {{shape: 'circle'|'ring', mx: number, my: number, radius: number, ry?: number, innerRatio?: number}} shape
+ * @param {number} mx Probe canvas x in CSS pixels.
+ * @param {number} my Probe canvas y in CSS pixels.
+ * @param {boolean} [touchPad=false] `true` to apply touch-halo padding.
+ * @returns {boolean} `true` when the probe point hits the shape.
+ * Side effects: none.
+ */
 function pointHitsShape(shape, mx, my, touchPad = false) {
   const dx = mx - shape.mx;
   const dy = my - shape.my;
@@ -1482,6 +1870,12 @@ function pointHitsShape(shape, mx, my, touchPad = false) {
   return Math.hypot(dx, dy) <= r;
 }
 
+/**
+ * Expose the live per-frame hit registry (seam tests & diagnostics).
+ *
+ * @returns {{shape: string, mx: number, my: number, radius: number, dispatch: object}[]}
+ * Side effects: none.
+ */
 function hitRegistryEntries() {
   return hitRegistry.entries;
 }
@@ -1540,11 +1934,29 @@ function hitTest(mx, my, pointerType = "mouse") {
 // Astrometric Tooltip (Mouse Hover + Touch Stationary Long-Press)
 // ---------------------------------------------------------------------------
 
+/**
+ * Hide the astrometric tooltip.
+ *
+ * @returns {void}
+ * Side effects: sets `#tooltip.hidden = true`.
+ */
 function hideTooltip() {
   const tip = document.getElementById("tooltip");
   if (tip) tip.hidden = true;
 }
 
+/**
+ * Populate and position the astrometric tooltip for the shape under a probe
+ * point, clamped inside 8px viewport margins (TC-029-014).
+ *
+ * @param {number} mx Probe canvas x in CSS pixels.
+ * @param {number} my Probe canvas y in CSS pixels.
+ * @param {string} [pointerType='mouse'] Pointer modality (mouse anchors the
+ * tooltip below the point, touch above it so the finger never covers it).
+ * @returns {boolean} `true` when a shape was hit and the tooltip shown.
+ * Side effects: replaces `#tooltip` innerHTML and style position; hides the
+ * tooltip when nothing is hit.
+ */
 function showTooltipAt(mx, my, pointerType = "mouse") {
   const tip = document.getElementById("tooltip");
   const hit = hitTest(mx, my, pointerType);
@@ -1621,25 +2033,62 @@ function showTooltipAt(mx, my, pointerType = "mouse") {
   return true;
 }
 
+/**
+ * Mouse-hover entry point: probe and show the tooltip at a pointer position.
+ *
+ * @param {{clientX: number, clientY: number, pointerType?: string}} ev Pointer position in CSS pixels.
+ * @returns {void}
+ * Side effects: tooltip DOM updates via `showTooltipAt`.
+ */
 function hover(ev) {
   showTooltipAt(ev.clientX, ev.clientY, ev.pointerType || "mouse");
 }
 
+/**
+ * Look up a planet record from the cached system detail.
+ *
+ * @param {number} idx Zero-based planet index.
+ * @returns {object | null} Planet record, or `null` when not cached.
+ * Side effects: none.
+ */
 function planetByIndex(idx) {
   const detail = detailCache.get(state.nav.watchedSystemId ?? "");
   return detail?.planets?.[idx] ?? null;
 }
 
+/**
+ * Look up a sub-orbital body of the selected planet from the cached detail.
+ *
+ * @param {number} subIdx Zero-based sub-orbital index.
+ * @returns {object | null} Sub-orbital record, or `null` when not cached.
+ * Side effects: none.
+ */
 function subBodyByIndex(subIdx) {
   const detail = detailCache.get(state.nav.watchedSystemId ?? "");
   return detail?.planets?.[state.selectedPlanetIdx ?? -1]?.sub_orbital_bodies?.[subIdx] ?? null;
 }
 
+/**
+ * Compose the display name for a planet (star name + Roman ordinal).
+ *
+ * @param {object} p Planet record (reads 0-based `orbital_index`).
+ * @returns {string} Display name.
+ * Side effects: none.
+ */
 function bodyDisplayName(p) {
   const sysName = state.nav.breadcrumb[1]?.label ?? "";
   return (sysName ? sysName + " " : "") + roman((p.orbital_index ?? 0) + 1);
 }
 
+/**
+ * Activate the shape under a click/tap point: drill into star systems,
+ * orbital bodies, sub-orbital bodies, or terminal leaves.
+ *
+ * @param {{clientX: number, clientY: number, pointerType?: string}} ev Pointer position in CSS pixels.
+ * @returns {Promise<void>}
+ * Side effects: navigation and selection mutation via the `select*` handlers;
+ * hides the tooltip when nothing is hit.
+ */
 async function click(ev) {
   const pType = ev.pointerType || "mouse";
   const hit = hitTest(ev.clientX, ev.clientY, pType);
@@ -1684,6 +2133,12 @@ let wasMultiTouch = false;
 let longPressTimer = null;
 let longPressFired = false;
 
+/**
+ * Cancel any pending stationary long-press timer.
+ *
+ * @returns {void}
+ * Side effects: clears the shared `longPressTimer` timeout (idempotent).
+ */
 function clearLongPress() {
   if (longPressTimer !== null) {
     clearTimeout(longPressTimer);
@@ -1691,6 +2146,14 @@ function clearLongPress() {
   }
 }
 
+/**
+ * Convert a pointer event to canvas-local CSS pixel coordinates (falls back
+ * to raw client coords when no bounding rect is available, e.g. stubs).
+ *
+ * @param {{clientX: number, clientY: number}} ev Pointer position in CSS pixels.
+ * @returns {{x: number, y: number}} Canvas-local point in CSS pixels.
+ * Side effects: none.
+ */
 function eventCanvasPoint(ev) {
   const rect = canvas.getBoundingClientRect?.();
   if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.top)) {
@@ -1699,6 +2162,14 @@ function eventCanvasPoint(ev) {
   return { x: ev.clientX, y: ev.clientY };
 }
 
+/**
+ * Compute pinch metrics for the two active pointers.
+ *
+ * @param {Map<number, {x: number, y: number}>} map Active pointer entries in CSS pixels.
+ * @returns {{midX: number, midY: number, span: number}} Midpoint in CSS
+ * pixels and inter-finger span in CSS pixels.
+ * Side effects: none.
+ */
 function computeTwoPointerMetrics(map) {
   const pts = Array.from(map.values());
   const a = pts[0];
@@ -1784,7 +2255,10 @@ canvas.addEventListener("pointermove", (ev) => {
 
   if (activePointers.size === 1 && panAnchor) {
     if (!panAnchor.panning) {
-      const threshold = pType === "mouse" ? MOUSE_DRAG_SLOP_PX : LONG_PRESS_DRIFT_MAX_PX + 0.01;
+      // AC4 / TC-029-014 (Step 6 QA Blocker 3): touch/pen pans arm only at
+      // TOUCH_TAP_SLOP_PX (12px) so an 11px-drift short tap still drills down;
+      // long-press still cancels above LONG_PRESS_DRIFT_MAX_PX (10px).
+      const threshold = pType === "mouse" ? MOUSE_DRAG_SLOP_PX : TOUCH_TAP_SLOP_PX;
       if (drift >= threshold) {
         panAnchor.panning = true;
         clearLongPress();
@@ -1808,6 +2282,20 @@ canvas.addEventListener("pointermove", (ev) => {
   }
 });
 
+/**
+ * Finalize a pointer gesture on lift or cancel.
+ *
+ * Re-anchors the surviving finger after 2 -> 1 transitions (zero camera
+ * jump, TC-029-011) and fires the drill-down `click` only for short taps
+ * (`drift < MOUSE_DRAG_SLOP_PX` 6px mouse / `TOUCH_TAP_SLOP_PX` 12px touch,
+ * AC4 / TC-029-014) that never panned and never fired a long-press.
+ *
+ * @param {{pointerId: number, pointerType?: string, clientX: number, clientY: number}} ev
+ * @param {boolean} cancelled `true` for `pointercancel` (suppresses the tap).
+ * @returns {void}
+ * Side effects: mutates `activePointers`, `panAnchor`, `pinchPrev`, gesture
+ * flags, and pointer capture; may run the async drill-down `click`.
+ */
 function finishPointer(ev, cancelled) {
   const pt = eventCanvasPoint(ev);
   const removed = activePointers.get(ev.pointerId);
@@ -1905,16 +2393,14 @@ document.getElementById("spectral-filter").addEventListener("change", (ev) => {
 });
 document.getElementById("event-log-toggle").addEventListener("click", () => {
   const log = document.getElementById("event-log");
-  const collapsed = log.classList.toggle("collapsed");
-  document.getElementById("hud-bottom").classList.toggle("log-expanded", !collapsed);
-  document.getElementById("event-log-toggle").setAttribute?.(
-    "aria-expanded",
-    collapsed ? "false" : "true"
-  );
+  // AC6 (Step 6 QA Blocker 1): expanding the log suspends the Tier-3 survey
+  // sheet on `<= 720px`; collapsing restores it unless explicitly dismissed.
+  setEventLog(log.classList.contains("collapsed"));
 });
 document.getElementById("survey").addEventListener("click", (ev) => {
   const target = ev.target;
   if (target && (target.id === "btn-survey-close" || target.closest?.("#btn-survey-close"))) {
+    state.surveyDismissed = true;
     upOneTier();
   }
 });
@@ -1939,6 +2425,16 @@ window.addEventListener("keydown", (ev) => {
     if (state.filterDrawerOpen) {
       setFilterDrawer(false);
       return;
+    }
+    // AC6 (Step 6 QA Blocker 1): at Tier 3 on `<= 720px`, Esc first collapses
+    // an expanded #event-log and restores the #survey bottom sheet before
+    // any tier unwinding — one drawer at a time.
+    if (state.nav.tier === M.TIER.LEAF && W() <= 720) {
+      const log = document.getElementById("event-log");
+      if (log && !log.classList.contains("collapsed")) {
+        setEventLog(false);
+        return;
+      }
     }
     upOneTier();
     return;
@@ -1981,6 +2477,14 @@ window.addEventListener("keydown", (ev) => {
 // ---------------------------------------------------------------------------
 
 let lastFrame = typeof performance !== "undefined" ? performance.now() : Date.now();
+/**
+ * One animation frame: advance the clock slew, clear the hit registry, draw
+ * the active tier, and schedule the next frame.
+ *
+ * @returns {Promise<void>}
+ * Side effects: mutates clock slew state; draws to the canvas; requests the
+ * next animation frame.
+ */
 async function frame() {
   const now = typeof performance !== "undefined" ? performance.now() : Date.now();
   const dt = now - lastFrame;
@@ -2007,6 +2511,15 @@ async function frame() {
   requestAnimationFrame(frame);
 }
 
+/**
+ * Boot the visualizer: sync the home link, load meta + galaxy, restore any
+ * `#system=` deep link (else fit Tier 0), open the telemetry WebSocket, and
+ * start the render loop.
+ *
+ * @returns {Promise<void>}
+ * Side effects: mutates all boot state (systems, nav, camera), replaces the
+ * URL hash, opens a WebSocket, and starts the `requestAnimationFrame` loop.
+ */
 export async function main() {
   syncHomeLink();
   await loadAll();
