@@ -576,17 +576,18 @@ ssh -n nova-staging@localhost 'chmod 700 /tmp/verify-v0101-se1715.sh && /tmp/ver
 ### Live Staging Test Case Matrix
 
 #### TC-V0101-E2E-01 — Empty-CWD Embedded `/` Landing Page & `/galaxy` Visualizer Serving
-- Starts Node A `sbd --web` from an empty scratch directory (`$EMPTY_CWD`) containing zero `web/` files.
+- Starts Node A `sbd --web` (`node_type = "fallow"`, `DEAD_BOOTSTRAP` hermetic config) from an empty scratch directory (`$EMPTY_CWD`) containing zero `web/` files.
 - Verifies `GET /`, `/index.html`, `/galaxy`, `/galaxy.html`, `/landing.js`, `/app.js`, `/math.js`, `/styles.css`, and `/favicon.svg` return `200 OK`, HTML routes carry `Cache-Control: no-cache`, `/` serves the landing page (`landing-body` + `/landing.js`), `/galaxy` serves the visualizer (`orrery` + `/app.js`), and `POST /galaxy` returns `405 Method Not Allowed`.
 
 #### TC-V0101-E2E-02 — `#32` Local Commit Immediately Reports `online: true` Before Any `/clock` Probe
-- On isolated Node A (`DEAD_BOOTSTRAP` hermetic config), executes `sb system generate --wait` and `sb system keep <id> --name VegaPrime`.
-- Immediately queries Node A `GET /api/v1/galaxy` and `GET /api/v1/systems/<id>` with zero `/clock` calls; asserts `online === true` and `liveness.probed === true`.
+- Starts a lightweight entropy-provider peer **Node P** (`node_type = "fallow"`, `web.enabled = false`, bootstrapping to Node A) and waits for Node A's `Connected Peers >= 1` so P2P `genesis.generate` has a live entropy provider while **Node B** remains completely stopped.
+- On Node A (`node_type = "fallow"` so roll #1 commits deterministically without requiring a habitable homeworld), executes `sb system generate --wait` and `sb system keep <id> --name VegaPrime`.
+- Immediately queries Node A `GET /api/v1/galaxy` and `GET /api/v1/systems/<id>` with zero `/clock` calls; asserts `online === true` and `liveness.probed === true`. Also captures non-empty `sb --socket <SOCK_A> system list` output while Node A is running for `TC-V0101-E2E-06`, then stops Node P cleanly before starting Node B.
 
 #### TC-V0101-E2E-03 — `#30` Delayed 2-Node `SyncCatalog` Catch-Up (`>= 2s` Post-Commit)
 - Waits `3s` (`>= 2s`) AFTER Node A commits `VegaPrime` so Node B's `first_discovered_at` is guaranteed strictly greater than `created_at`.
 - Starts Node B configured with `bootstrap_nodes = ["/ip4/127.0.0.1/tcp/<PORT_A>/p2p/<PEER_A>"]`.
-- Polls Node B `GET /api/v1/galaxy` until `VegaPrime` arrives via `SyncCatalog` and asserts **0** `"rejecting galaxy announcement"` warnings in both Node A and Node B logs.
+- Polls Node B `GET /api/v1/galaxy` until `VegaPrime` arrives via `SyncCatalog` and asserts **0** `"rejecting galaxy announcement"` warnings across Node A, Node P, and Node B logs.
 
 #### TC-V0101-E2E-04 — `#33` Unprobed Remote System Enters and Stays `online: null` Across `3s` Idle Window
 - Immediately checks Node B `GET /api/v1/galaxy` and `GET /api/v1/systems/<id>` for `VegaPrime`: asserts `online === null` and `liveness.probed === false`.
@@ -597,9 +598,9 @@ ssh -n nova-staging@localhost 'chmod 700 /tmp/verify-v0101-se1715.sh && /tmp/ver
 - Terminates Node A, sleeps `6s` to clear Node B's 5-second `/clock` coalescing cache, then calls Node B `GET /api/v1/systems/<id>/clock` again.
 - Asserts HTTP `200 OK` (NEVER `504`), `online === false`, and Node B `/api/v1/galaxy` persists `online === false`.
 
-#### TC-V0101-E2E-06 — `#31` Live `sb` CLI Output Hint Verification
-- Runs `sb --socket <SOCK_B> system list`, `sb --socket <SOCK_B> system candidates`, and `sb system add LegacyCheck` (expecting exit code `1`).
-- Verifies canonical `sb system ...` hints appear and zero legacy pre-0.9 `tw` CLI subcommand hints (`system|node|init`) appear in stdout or stderr.
+#### TC-V0101-E2E-06 — `#31` Live `sb` CLI Output Hint Verification (Non-Empty + Empty Paths)
+- Verifies all 4 live CLI outputs: captured non-empty `Node A` `sb system list` (`sb/src/main.rs:713` — asserts `"VegaPrime"` and `"sb system show"`), empty `Node B` `sb system list` (`"No systems found."`), empty `Node B` `sb system candidates` (`"sb system generate"`), and `sb system add LegacyCheck` (exit code `1`, stderr contains `"sb system add"` and `"sb system generate"`).
+- Asserts zero legacy pre-0.9 `tw` CLI subcommand hints (`system|node|init`) appear across any of the four stdout/stderr captures.
 
 ### Standalone Verification Script (`/tmp/verify-v0101-se1715.sh`)
 
@@ -624,25 +625,36 @@ DEAD_BOOTSTRAP="/ip4/127.0.0.1/tcp/1"
 WORK_ROOT="$(mktemp -d /tmp/sb-v0101-e2e.XXXXXX)"
 EMPTY_CWD="$WORK_ROOT/empty-cwd"
 DIR_A="$WORK_ROOT/node-a"
+DIR_P="$WORK_ROOT/node-p"
 DIR_B="$WORK_ROOT/node-b"
-mkdir -p "$EMPTY_CWD" "$DIR_A" "$DIR_B"
+NODE_A_LIST_FILE="$WORK_ROOT/node-a-system-list.txt"
+mkdir -p "$EMPTY_CWD" "$DIR_A" "$DIR_P" "$DIR_B"
 
 PID_A=""
+PID_P=""
 PID_B=""
+
+stop_pid() {
+  local pid="$1"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+  fi
+}
 
 cleanup() {
   local rc=$?
-  if [[ -n "$PID_B" ]] && kill -0 "$PID_B" 2>/dev/null; then
-    kill "$PID_B" 2>/dev/null || true
-    wait "$PID_B" 2>/dev/null || true
-  fi
-  if [[ -n "$PID_A" ]] && kill -0 "$PID_A" 2>/dev/null; then
-    kill "$PID_A" 2>/dev/null || true
-    wait "$PID_A" 2>/dev/null || true
-  fi
+  stop_pid "$PID_B"
+  stop_pid "$PID_P"
+  stop_pid "$PID_A"
   if [[ $rc -ne 0 ]]; then
     echo "=== FAILED (rc=$rc): tailing daemon logs ===" >&2
     [[ -f "$DIR_A/sbd.log" ]] && { echo "--- node-a log ---" >&2; tail -n 60 "$DIR_A/sbd.log" >&2; }
+    [[ -f "$DIR_P/sbd.log" ]] && { echo "--- node-p log ---" >&2; tail -n 60 "$DIR_P/sbd.log" >&2; }
     [[ -f "$DIR_B/sbd.log" ]] && { echo "--- node-b log ---" >&2; tail -n 60 "$DIR_B/sbd.log" >&2; }
   fi
   rm -rf "$WORK_ROOT"
@@ -650,12 +662,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-read -r P2P_A WEB_A P2P_B WEB_B <<EOF
+read -r P2P_A WEB_A P2P_B WEB_B P2P_P <<EOF
 $(python3 - <<'PY'
 import socket
 socks = []
 ports = []
-for _ in range(4):
+for _ in range(5):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
     ports.append(str(s.getsockname()[1]))
@@ -668,8 +680,10 @@ PY
 EOF
 
 SOCK_A="$DIR_A/sbd.sock"
+SOCK_P="$DIR_P/sbd.sock"
 SOCK_B="$DIR_B/sbd.sock"
 CONF_A="$DIR_A/config.toml"
+CONF_P="$DIR_P/config.toml"
 CONF_B="$DIR_B/config.toml"
 
 cat > "$CONF_A" <<EOF
@@ -679,7 +693,7 @@ log_level = "info"
 pid_file = "$DIR_A/sbd.pid"
 
 [node]
-node_type = "homestar"
+node_type = "fallow"
 
 [api]
 unix_socket = "$SOCK_A"
@@ -710,7 +724,23 @@ wait_http_ready() {
   return 1
 }
 
-echo "[1/6] Starting Node A from empty cwd ($EMPTY_CWD) on P2P=$P2P_A WEB=$WEB_A ..."
+wait_peer_connected() {
+  local sock="$1"
+  local tries=60
+  while (( tries > 0 )); do
+    local cnt
+    cnt="$("$SB_BIN" --socket "$sock" node status 2>/dev/null | awk '/^Connected Peers:/ {print $3}' || true)"
+    if [[ "$cnt" =~ ^[0-9]+$ ]] && (( cnt >= 1 )); then
+      return 0
+    fi
+    sleep 0.5
+    tries=$((tries - 1))
+  done
+  echo "FAIL: timed out waiting for >= 1 connected peer on $sock" >&2
+  return 1
+}
+
+echo "[1/6] Starting Node A (fallow) from empty cwd ($EMPTY_CWD) on P2P=$P2P_A WEB=$WEB_A ..."
 "$SB_BIN" init --data-dir "$DIR_A" >/dev/null
 (cd "$EMPTY_CWD" && exec "$SBD_BIN" --config "$CONF_A" --web >"$DIR_A/sbd.log" 2>&1) &
 PID_A=$!
@@ -746,12 +776,39 @@ assert code == 405, f"POST /galaxy expected 405, got {code}"
 print("PASS TC-V0101-E2E-01")
 PY
 
-echo "[3/6] TC-V0101-E2E-02: Generating & committing local star system on Node A (#32 immediate online: true) ..."
+echo "[3/6] TC-V0101-E2E-02: Starting entropy-provider Node P, running P2P genesis & fallow commit on Node A (#32 immediate online: true) ..."
 NODE_A_PEER_ID="$("$SB_BIN" --socket "$SOCK_A" node status | awk '/^Peer ID:/ {print $3}')"
 if [[ -z "$NODE_A_PEER_ID" ]]; then
   echo "FAIL: could not read Node A Peer ID from sb node status" >&2
   exit 1
 fi
+
+cat > "$CONF_P" <<EOF
+[daemon]
+data_dir = "$DIR_P"
+log_level = "info"
+pid_file = "$DIR_P/sbd.pid"
+
+[node]
+node_type = "fallow"
+
+[api]
+unix_socket = "$SOCK_P"
+
+[network]
+listen_addrs = ["/ip4/127.0.0.1/tcp/$P2P_P"]
+bootstrap_nodes = ["/ip4/127.0.0.1/tcp/$P2P_A/p2p/$NODE_A_PEER_ID"]
+max_peers = 32
+peer_store_file = "peers.json"
+
+[web]
+enabled = false
+EOF
+
+"$SB_BIN" init --data-dir "$DIR_P" >/dev/null
+(cd "$EMPTY_CWD" && exec "$SBD_BIN" --config "$CONF_P" >"$DIR_P/sbd.log" 2>&1) &
+PID_P=$!
+wait_peer_connected "$SOCK_A"
 
 "$SB_BIN" --socket "$SOCK_A" system generate --wait >/dev/null
 CAND_ID="$("$SB_BIN" --socket "$SOCK_A" system candidates | awk '/^[0-9]+/ {print $1; exit}')"
@@ -760,6 +817,9 @@ if [[ -z "$CAND_ID" ]]; then
   exit 1
 fi
 "$SB_BIN" --socket "$SOCK_A" system keep "$CAND_ID" --name "VegaPrime" >/dev/null
+
+# Capture non-empty Node A `sb system list` while Node A is alive (exercises sb/src/main.rs:713).
+"$SB_BIN" --socket "$SOCK_A" system list >"$NODE_A_LIST_FILE" 2>&1
 
 SYS_ID="$(python3 - "$WEB_A" <<'PY'
 import json, sys, time, urllib.request
@@ -788,6 +848,8 @@ assert liv.get("probed") is True, f"#32 FAIL: detail liveness.probed expected Tr
 print(sid)
 PY
 )"
+stop_pid "$PID_P"
+PID_P=""
 echo "PASS TC-V0101-E2E-02 (VegaPrime system_id=$SYS_ID)"
 
 echo "[4/6] TC-V0101-E2E-03: Waiting 3s (>=2s) then starting Node B to verify #30 SyncCatalog catch-up ..."
@@ -852,7 +914,7 @@ assert liv.get("online") is None and liv.get("probed") is False, (
 print("PASS TC-V0101-E2E-03 (SyncCatalog populated & initial online=null)")
 PY
 
-if grep -qi "rejecting galaxy announcement" "$DIR_A/sbd.log" "$DIR_B/sbd.log"; then
+if grep -qi "rejecting galaxy announcement" "$DIR_A/sbd.log" "$DIR_P/sbd.log" "$DIR_B/sbd.log"; then
   echo "FAIL TC-V0101-E2E-03: found 'rejecting galaxy announcement' warning in daemon logs" >&2
   exit 1
 fi
@@ -881,8 +943,7 @@ assert row is not None and row["online"] is True, f"FAIL: /api/v1/galaxy did not
 print("PASS TC-V0101-E2E-04 (idle null stable) & TC-V0101-E2E-05a (/clock null -> true)")
 PY
 
-kill "$PID_A"
-wait "$PID_A" 2>/dev/null || true
+stop_pid "$PID_A"
 PID_A=""
 sleep 6
 
@@ -902,26 +963,38 @@ assert row is not None and row["online"] is False, f"FAIL: /api/v1/galaxy did no
 print("PASS TC-V0101-E2E-05b (Node A stopped -> /clock 200 OK online=false)")
 PY
 
-echo "[6/6] TC-V0101-E2E-06: Verifying #31 live sb CLI hints ..."
-python3 - "$SB_BIN" "$SOCK_B" <<'PY'
-import re, subprocess, sys
+echo "[6/6] TC-V0101-E2E-06: Verifying #31 live sb CLI hints (non-empty Node A list + empty Node B list/candidates + add) ..."
+python3 - "$SB_BIN" "$SOCK_B" "$NODE_A_LIST_FILE" <<'PY'
+import pathlib, re, subprocess, sys
 
-sb_bin, sock_b = sys.argv[1], sys.argv[2]
+sb_bin, sock_b, node_a_list_path = sys.argv[1], sys.argv[2], sys.argv[3]
 legacy_pat = re.compile(r"\b" + "t" + "w" + r"\s+(system|node|init)\b", re.IGNORECASE)
 
+node_a_list = pathlib.Path(node_a_list_path).read_text()
 p_list = subprocess.run([sb_bin, "--socket", sock_b, "system", "list"], capture_output=True, text=True, check=True)
 p_cand = subprocess.run([sb_bin, "--socket", sock_b, "system", "candidates"], capture_output=True, text=True, check=True)
-p_add = subprocess.run([sb_bin, "--socket", sock_b, "system", "add", "LegacyCheck"], capture_output=True, text=True)
+p_add = subprocess.run([sb_bin, "system", "add", "LegacyCheck"], capture_output=True, text=True)
 
+assert "VegaPrime" in node_a_list and "sb system show" in node_a_list, (
+    f"#31 FAIL: expected non-empty Node A 'sb system show' hint (sb/src/main.rs:713), got: {node_a_list!r}"
+)
+assert "No systems found." in p_list.stdout, f"expected empty Node B list message, got: {p_list.stdout!r}"
+assert "sb system generate" in (p_list.stdout + p_cand.stdout), (
+    f"#31 FAIL: expected 'sb system generate' hint in empty Node B output, got: {p_cand.stdout!r}"
+)
 assert p_add.returncode != 0, "sb system add must exit non-zero"
-assert "sb system generate" in p_cand.stdout, f"expected 'sb system generate' hint, got: {p_cand.stdout!r}"
 assert "sb system add" in p_add.stderr and "sb system generate" in p_add.stderr, (
     f"expected 'sb system add' & 'sb system generate' hints, got: {p_add.stderr!r}"
 )
-for label, txt in [("list", p_list.stdout + p_list.stderr), ("candidates", p_cand.stdout + p_cand.stderr), ("add", p_add.stdout + p_add.stderr)]:
+for label, txt in [
+    ("node-a-list", node_a_list),
+    ("node-b-list", p_list.stdout + p_list.stderr),
+    ("node-b-candidates", p_cand.stdout + p_cand.stderr),
+    ("add", p_add.stdout + p_add.stderr),
+]:
     m = legacy_pat.search(txt)
     assert m is None, f"#31 FAIL: legacy CLI hint {m.group(0)!r} found in {label}: {txt!r}"
-print("PASS TC-V0101-E2E-06 (#31 live sb CLI hints clean)")
+print("PASS TC-V0101-E2E-06 (#31 live sb CLI hints clean across non-empty & empty paths)")
 PY
 
 echo "ALL STARBITRAGE v0.10.1 STAGING E2E CHECKS PASSED"
