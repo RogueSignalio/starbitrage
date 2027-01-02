@@ -98,8 +98,8 @@ The repository uses Git `object-format=sha256`, which Git < 2.42 cannot
 clone.  For those hosts, install straight from the signed release tarball:
 
 ```bash
-curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz | tar -xz
-cd starbitrage-0.10.0
+curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.1.tar.gz | tar -xz
+cd starbitrage-0.10.1
 ./install.sh -y
 ```
 
@@ -141,7 +141,7 @@ known peers are address-less (#108) or within `bootstrap_fallback_secs`
 You should see log output like:
 
 ```
-INFO sbd: Starbitrage Daemon (sbd) starting version=0.10.0
+INFO sbd: Starbitrage Daemon (sbd) starting version=0.10.1
 INFO sbd: Node identity ready peer_id=12D3KooW...
 INFO sbd: P2P listening addr=/ip4/0.0.0.0/tcp/4001
 INFO sbd: Known-peer dial started
@@ -159,7 +159,7 @@ Expected output (example for a node behind home NAT):
 
 ```
 Peer ID:            12D3KooW...
-Version:            0.10.0
+Version:            0.10.1
 Protocol:           1.1.0
 Reachability:       outbound-only
 NAT Status:         Private
@@ -348,9 +348,9 @@ to start) if no passphrase can be obtained and stdin is not a TTY.
 
 ---
 
-### Star System Visualizer (`[web]`, `sbd --web`, `--web-listen`)
+### Observatory Web UI (`[web]`, `sbd --web`, `--web-listen`)
 
-The daemon ships a built-in, strictly read-only HTTP + WebSocket visualizer
+The daemon ships a built-in, strictly read-only HTTP + WebSocket observatory
 (Deep-Space Observatory design system — see `DESIGN.md`):
 
 ```toml
@@ -365,10 +365,18 @@ sbd --web                        # enable with the configured address
 sbd --web-listen 127.0.0.1:8080  # override the bind address (implies --web)
 ```
 
-Endpoints: `GET /` (embedded UI), `/api/v1/meta`, `/api/v1/galaxy`,
-`/api/v1/systems/{system_id}`, `/api/v1/systems/{system_id}/clock`, and
-`/ws/v1/events`.  Only `GET` exists (mutations answer `405`); no admin
-RPCs, key material, or network plumbing are ever exposed through it.
+Endpoints: `GET /` — the Deep-Space Observatory landing page (live galaxy
+status pill, observatory pillars, copyable quick-start strip) — and
+`GET /galaxy` — the 4-tier Star System Visualizer / Galactic Map
+(`#system=<32-hex>` deep links are shareable and restore on cold boot),
+plus `/index.html` and `/galaxy.html` aliases, static assets
+(`/landing.js`, `/styles.css`, `/app.js`, `/math.js`, `/favicon.svg`, and
+`/assets/{file}`), and the JSON surface `/api/v1/meta`, `/api/v1/galaxy`,
+`/api/v1/systems/{system_id}` (with the 3-state `liveness` object:
+`online` is `true`, `false`, or `null` for never-probed systems),
+`/api/v1/systems/{system_id}/clock`, and `/ws/v1/events`.  Only `GET`
+exists (mutations answer `405`); no admin RPCs, key material, or network
+plumbing are ever exposed through it.
 
 For a standalone `web/` deployment (UI served from a different origin),
 set `cors_origins` to the viewer origin and point the UI at the daemon with
@@ -394,7 +402,7 @@ accepted (anything else falls back to same-origin).
 
 | Command | Description |
 |---------|-------------|
-| `sbadmin network status` | Pretty-printed JSON `node.status`: peer ID, version (`0.10.0`), protocol (`1.1.0`), reachability, NAT status, relay reservations/circuits, pre-handshake depth, peer count |
+| `sbadmin network status` | Pretty-printed JSON `node.status`: peer ID, version (`0.10.1`), protocol (`1.1.0`), reachability, NAT status, relay reservations/circuits, pre-handshake depth, peer count |
 | `sbadmin network peers` | Pretty-printed JSON `node.peers`: all known peers with `state`, active `connection_type` (`null` when disconnected), persisted `last_connection_type`, `reachability`, and favored flags (#125) |
 | `sbadmin --version` | Print `sbadmin` version |
 | `sbadmin --help` | Full command reference |
@@ -444,7 +452,7 @@ sbd --log-level debug
 
 Common causes:
 - **Outbound TCP blocked by firewall** — player nodes do **not** need inbound TCP 4001 open (outbound-only NAT works automatically), but outbound TCP to bootstrap/relay peers (default port 4001) must be allowed
-- **Version mismatch (`UPGRADE_REQUIRED`)** — `v0.10.0` uses wire protocol `1.1.0` (`MIN_PROTOCOL_VERSION = 1.0.0`, so `v0.10.0` and `v0.9.x` interoperate) over versionless `/starbitrage/*` streams and rejects `0.8.0` (`3.0.0`), `0.7.1` (`2.0.0`), or older peers; ensure your binary is `0.10.0` (`sbd --version`)
+- **Version mismatch (`UPGRADE_REQUIRED`)** — `v0.10.1` uses wire protocol `1.1.0` (`MIN_PROTOCOL_VERSION = 1.0.0`, so `v0.10.x` and `v0.9.x` interoperate) over versionless `/starbitrage/*` streams and rejects `0.8.0` (`3.0.0`), `0.7.1` (`2.0.0`), or older peers; ensure your binary is `0.10.1` (`sbd --version`)
 - **No internet access** — `sbd` needs to reach `starbitrage.roguesignal.io` (or your configured `bootstrap_nodes`) on first start
 - **Another `sbd` already running** — check with `ps aux | grep sbd`; use `sbadmin network status` to verify
 

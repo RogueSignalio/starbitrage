@@ -568,9 +568,14 @@ fn tc_016_034_strict_in_universe_negative_plumbing_audit() {
         ("kademlia", "UI banned"),
         ("multiaddr", "UI banned"),
     ];
+    // RE-BASELINED (SE #1715, #29/TC-029-005): the file list now covers
+    // the two new embedded assets — `web/galaxy.html` (the dedicated
+    // visualizer route) and `web/landing.js` (the landing controller).
     let files = [
         "DESIGN.md",
         "web/index.html",
+        "web/galaxy.html",
+        "web/landing.js",
         "web/styles.css",
         "web/math.js",
         "web/app.js",
@@ -753,8 +758,12 @@ fn tc_16_028_fix_api_ui_seam_end_to_end() {
         .enable_all()
         .build()
         .expect("rt");
+    // RE-BASELINED (SE #1715, #32): spawn_server takes the local PeerId
+    // for the WebState defense-in-depth rule — here it is the seeded
+    // system's own host identity, so the row projects `online: true`.
+    let local_peer_id = identity.peer_id.to_string();
     let mut handle = rt
-        .block_on(web::spawn_server(&web_cfg, db, bus))
+        .block_on(web::spawn_server(&web_cfg, db, bus, local_peer_id))
         .expect("spawn");
     let addr = handle.local_addr;
     drop(handle.take_probe_rx());
@@ -950,5 +959,856 @@ const fetchJson = async (p) => {
             r["label"],
             r["detail"]
         );
+    }
+}
+
+// ===========================================================================
+// SE Run #1715 Chunk 3 (#29 & #33): TC-029-005..016 Frontend & Seam Tests
+// ===========================================================================
+
+/// TC-029-005, TC-029-006, TC-029-007: Landing-page HTML/CSS shell, OpenGraph
+/// metadata, 3 observatory pillars, v0.10.1 quick-start install strip, live
+/// `/api/v1/meta` status pill + unreachable fallback, and `?backend=` link
+/// forwarding.
+#[test]
+fn tc_029_005_006_007_landing_page_shell_meta_pillars_and_quickstart() {
+    let index_html = std::fs::read_to_string(repo_root().join("web/index.html"))
+        .expect("read web/index.html");
+    let galaxy_html = std::fs::read_to_string(repo_root().join("web/galaxy.html"))
+        .expect("read web/galaxy.html");
+    let styles_css = std::fs::read_to_string(repo_root().join("web/styles.css"))
+        .expect("read web/styles.css");
+
+    // TC-029-005: semantic landmarks, OpenGraph metadata, and shell separation.
+    for needle in [
+        "class=\"landing-body\"",
+        "<header",
+        "<main",
+        "<footer",
+        "property=\"og:title\"",
+        "property=\"og:description\"",
+        "property=\"og:type\" content=\"website\"",
+        "src=\"/landing.js\"",
+        "aria-live=\"polite\"",
+    ] {
+        assert!(
+            index_html.contains(needle),
+            "web/index.html must contain {needle}"
+        );
+    }
+    assert!(
+        !index_html.contains("id=\"orrery\""),
+        "web/index.html must not embed #orrery"
+    );
+    assert!(
+        galaxy_html.contains("class=\"visualizer-body\"")
+            && galaxy_html.contains("id=\"orrery\"")
+            && galaxy_html.contains("id=\"hud-header\"")
+            && galaxy_html.contains("id=\"hud-bottom\""),
+        "web/galaxy.html must carry the anti-collision visualizer HUD shell"
+    );
+
+    // TC-029-007: three .glass-card pillars + v0.10.1 quick-start install strip.
+    for needle in [
+        "Multi-Peer Genesis Ceremonies",
+        "Living Keplerian Universe",
+        "Sovereign Player Nodes",
+        "v0.10.1.tar.gz",
+        "starbitrage-0.10.1",
+        "./install.sh -y",
+        "INSTALL.md",
+        "/releases",
+    ] {
+        assert!(
+            index_html.contains(needle),
+            "web/index.html must document {needle}"
+        );
+    }
+
+    // TC-029-005 & TC-029-017/019 CSS surface invariants.
+    for css_needle in [
+        "body.landing-body",
+        "min-height: 100dvh",
+        "overflow-x: hidden",
+        "overflow-y: auto",
+        "touch-action: none",
+        "overscroll-behavior: contain",
+        "white-space: normal",
+        "tabular-nums",
+    ] {
+        assert!(
+            styles_css.contains(css_needle),
+            "web/styles.css must define {css_needle}"
+        );
+    }
+
+    // TC-029-006 & TC-029-007 Node ESM controller checks (`landing.js` + `math.js`).
+    let script = r#"
+globalThis.__STARBITRAGE_NO_BOOT__ = true;
+const http = await import('node:http');
+const { pathToFileURL } = await import('node:url');
+
+const srv = http.createServer((req, res) => {
+  if (req.url === '/api/v1/meta') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ version: '0.10.1', committed_system_count: 7 }));
+  } else {
+    res.writeHead(404);
+    res.end();
+  }
+});
+await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+const port = srv.address().port;
+
+const links = [
+  { href: '/galaxy', setAttribute(k, v) { this[k] = v; } },
+  { href: '/galaxy', setAttribute(k, v) { this[k] = v; } },
+];
+const pill = {
+  textContent: '',
+  live: false,
+  classList: {
+    toggle(cls, on) { if (cls === 'is-live') pill.live = Boolean(on); },
+    remove(cls) { if (cls === 'is-live') pill.live = false; },
+  },
+};
+globalThis.window = {
+  location: {
+    origin: 'http://127.0.0.1:' + port,
+    pathname: '/',
+    search: '?backend=' + encodeURIComponent('http://127.0.0.1:' + port),
+  },
+  addEventListener() {},
+  matchMedia: () => ({ matches: true }),
+};
+globalThis.document = {
+  getElementById: (id) => (id === 'galaxy-status-pill' ? pill : null),
+  querySelectorAll: () => links,
+};
+
+const landing = await import(pathToFileURL(process.argv[2]).href);
+const math = await import(pathToFileURL(process.argv[3]).href);
+const results = [];
+const check = (label, ok, detail = '') => results.push({ label, ok, detail });
+
+check('pill-plural', landing.formatLiveGalaxyPill({ committed_system_count: 7, version: '0.10.1' }) ===
+  '● LIVE GALAXY · 7 CHARTED SYSTEMS · v0.10.1');
+check('pill-singular', landing.formatLiveGalaxyPill({ committed_system_count: 1, version: '0.10.1' }) ===
+  '● LIVE GALAXY · 1 CHARTED SYSTEM · v0.10.1');
+check('pill-null-fallback', landing.formatLiveGalaxyPill(null) ===
+  '● DEEP-SPACE OBSERVATORY · DECENTRALIZED GALAXY');
+
+await landing.refreshStatusPill();
+check('live-fetch-pill', pill.textContent === '● LIVE GALAXY · 7 CHARTED SYSTEMS · v0.10.1' && pill.live, pill.textContent);
+
+landing.syncGalaxyLinks();
+check('backend-forwarded-to-galaxy', links[0].href.startsWith('/galaxy?backend='), links[0].href);
+check('static-html-galaxy-href', math.buildPageHref('galaxy', '/preview/index.html', '?backend=http://x') ===
+  '/preview/galaxy.html?backend=http://x');
+check('static-html-home-href', math.buildPageHref('home', '/preview/galaxy.html', '?backend=http://x') ===
+  '/preview/index.html?backend=http://x');
+
+await new Promise((resolve) => srv.close(resolve));
+globalThis.window.location.search = '?backend=http%3A%2F%2F127.0.0.1%3A1';
+await landing.refreshStatusPill();
+check('offline-fallback-pill', pill.textContent === '● DEEP-SPACE OBSERVATORY · DECENTRALIZED GALAXY' && !pill.live, pill.textContent);
+
+console.log(JSON.stringify(results));
+"#;
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let driver = tmp.path().join("landing_test.mjs");
+    std::fs::write(&driver, script).expect("write driver");
+    let out = node()
+        .arg(driver.to_str().unwrap())
+        .arg(repo_root().join("web/landing.js").to_str().unwrap())
+        .arg(repo_root().join("web/math.js").to_str().unwrap())
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "landing test driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).expect("json");
+    for r in &results {
+        assert!(
+            r["ok"].as_bool().expect("ok"),
+            "landing case {} failed: {}",
+            r["label"],
+            r["detail"]
+        );
+    }
+}
+
+/// TC-029-008: Pure `parseDeepLinkHash` and `formatDeepLinkHash` BVA,
+/// adversarial sanitization, and round-trip parity matrix (`web/math.js`).
+#[test]
+fn tc_029_008_deep_link_hash_parser_and_formatter_bva_matrix() {
+    let script = r#"
+const { pathToFileURL } = await import('node:url');
+const m = await import(pathToFileURL(process.argv[2]).href);
+const results = [];
+const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const check = (label, got, want) =>
+  results.push({ label, ok: eq(got, want), detail: JSON.stringify({ got, want }) });
+
+const HEX = '0123456789abcdef0123456789abcdef';
+const EMPTY = { systemId: null, planetIdx: null, subIdx: null, leaf: null };
+
+check('empty-str', m.parseDeepLinkHash(''), EMPTY);
+check('bare-hash', m.parseDeepLinkHash('#'), EMPTY);
+check('sys-only', m.parseDeepLinkHash('#system=' + HEX),
+  { systemId: HEX, planetIdx: null, subIdx: null, leaf: null });
+check('bva-planet-0', m.parseDeepLinkHash('#system=' + HEX + '&planet=0'),
+  { systemId: HEX, planetIdx: 0, subIdx: null, leaf: null });
+check('planet-and-sub', m.parseDeepLinkHash('#system=' + HEX + '&planet=2&sub=1'),
+  { systemId: HEX, planetIdx: 2, subIdx: 1, leaf: null });
+check('leaf-star', m.parseDeepLinkHash('#system=' + HEX + '&leaf=star'),
+  { systemId: HEX, planetIdx: null, subIdx: null, leaf: 'star' });
+check('leaf-planet', m.parseDeepLinkHash('#system=' + HEX + '&planet=2&leaf=planet'),
+  { systemId: HEX, planetIdx: 2, subIdx: null, leaf: 'planet' });
+
+// Adversarial & boundary rejections.
+check('uppercase-rejected', m.parseDeepLinkHash('#system=ABCDEF0123456789abcdef0123456789'), EMPTY);
+check('31-chars-rejected', m.parseDeepLinkHash('#system=0123456789abcdef0123456789abcde'), EMPTY);
+check('33-chars-rejected', m.parseDeepLinkHash('#system=0123456789abcdef0123456789abcdef0'), EMPTY);
+check('neg-planet', m.parseDeepLinkHash('#system=' + HEX + '&planet=-1'),
+  { systemId: HEX, planetIdx: null, subIdx: null, leaf: null });
+check('float-and-nan', m.parseDeepLinkHash('#system=' + HEX + '&planet=1.5&sub=NaN'),
+  { systemId: HEX, planetIdx: null, subIdx: null, leaf: null });
+check('orphan-sub', m.parseDeepLinkHash('#system=' + HEX + '&sub=0'),
+  { systemId: HEX, planetIdx: null, subIdx: null, leaf: null });
+check('xss-leaf', m.parseDeepLinkHash('#system=' + HEX + '&leaf=xss<script>'),
+  { systemId: HEX, planetIdx: null, subIdx: null, leaf: null });
+
+// Formatter & round-trip parity.
+const sysObj = { system_id: HEX };
+check('fmt-t0', m.formatDeepLinkHash(0, sysObj, null, null), '');
+check('fmt-t1', m.formatDeepLinkHash(1, sysObj, null, null), '#system=' + HEX);
+check('fmt-t2', m.formatDeepLinkHash(2, sysObj, 2, null), '#system=' + HEX + '&planet=2');
+check('fmt-t3-star', m.formatDeepLinkHash(3, sysObj, null, null, 'star'), '#system=' + HEX + '&leaf=star');
+check('fmt-t3-planet', m.formatDeepLinkHash(3, sysObj, 2, null, 'planet'), '#system=' + HEX + '&planet=2&leaf=planet');
+check('fmt-t3-sub', m.formatDeepLinkHash(3, sysObj, 2, 1), '#system=' + HEX + '&planet=2&sub=1');
+
+for (const [label, h, want] of [
+  ['rt-t1', m.formatDeepLinkHash(1, HEX), { systemId: HEX, planetIdx: null, subIdx: null, leaf: null }],
+  ['rt-t2', m.formatDeepLinkHash(2, HEX, 4, null), { systemId: HEX, planetIdx: 4, subIdx: null, leaf: null }],
+  ['rt-t3-star', m.formatDeepLinkHash(3, HEX, null, null, 'star'), { systemId: HEX, planetIdx: null, subIdx: null, leaf: 'star' }],
+  ['rt-t3-planet', m.formatDeepLinkHash(3, HEX, 3, null, 'planet'), { systemId: HEX, planetIdx: 3, subIdx: null, leaf: 'planet' }],
+  ['rt-t3-sub', m.formatDeepLinkHash(3, HEX, 3, 0), { systemId: HEX, planetIdx: 3, subIdx: 0, leaf: null }],
+]) {
+  check(label, m.parseDeepLinkHash(h), want);
+}
+
+console.log(JSON.stringify(results));
+"#;
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let driver = tmp.path().join("deeplink_bva.mjs");
+    std::fs::write(&driver, script).expect("write driver");
+    let out = node()
+        .arg(driver.to_str().unwrap())
+        .arg(repo_root().join("web/math.js").to_str().unwrap())
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "deeplink driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).expect("json");
+    for r in &results {
+        assert!(
+            r["ok"].as_bool().expect("ok"),
+            "TC-029-008 case {} failed: {}",
+            r["label"],
+            r["detail"]
+        );
+    }
+}
+
+/// TC-029-010 & TC-029-011 (pure math leg): off-center cursor & pinch-midpoint
+/// focal-point zoom invariant (`<= 1e-6 px` drift) and BVA zoom clamping across
+/// Tier 0 (`[0.2, 40]`), Tier 1 (`[0.35, 10]`), and Tier 2 (`[0.4, 8]`).
+#[test]
+fn tc_029_010_011_focal_zoom_and_camera_bounds_unit_matrix() {
+    let script = r#"
+const { pathToFileURL } = await import('node:url');
+const m = await import(pathToFileURL(process.argv[2]).href);
+const results = [];
+const check = (label, ok, detail = '') => results.push({ label, ok, detail });
+
+const tiers = [
+  { name: 'tier0', w: 1440, h: 900, base: (900 * 0.4) / m.GALAXY_RADIUS, min: 0.2, max: 40.0, fx: 320, fy: 260 },
+  { name: 'tier1', w: 1440, h: 900, base: 1.0, min: 0.35, max: 10.0, fx: 320, fy: 260 },
+  { name: 'tier2', w: 1440, h: 900, base: 1.0, min: 0.4, max: 8.0, fx: 320, fy: 260 },
+  { name: 'pinch-mobile', w: 375, h: 812, base: 375 / 540, min: 0.35, max: 10.0, fx: 170, fy: 320 },
+];
+
+for (const t of tiers) {
+  const cam0 = { cx: 18.5, cy: -12.25, zoom: 1.0, scale: t.base, tilt: 0.45 };
+  // World point under (fx, fy) BEFORE zoom:
+  const s0 = t.base * cam0.zoom;
+  const wx = (t.fx - t.w / 2) / s0 - cam0.cx;
+  const wy = (t.fy - t.h / 2) / s0 - cam0.cy;
+  const cam1 = m.zoomAroundPoint(cam0, 2.0, t.fx, t.fy, t.w, t.h, t.base, t.min, t.max);
+  const pxAfter = t.w / 2 + (wx + cam1.cx) * cam1.scale;
+  const pyAfter = t.h / 2 + (wy + cam1.cy) * cam1.scale;
+  const drift = Math.hypot(pxAfter - t.fx, pyAfter - t.fy);
+  check(t.name + '-focal-drift', drift <= 1e-6 && Math.abs(cam1.zoom - 2.0) < 1e-9, 'drift=' + drift);
+
+  // Simultaneous 2-finger pinch + pan from (fx, fy) -> (fx + 24, fy - 18):
+  const camPan = m.zoomAroundPoint(cam0, 1.8, t.fx, t.fy, t.w, t.h, t.base, t.min, t.max, t.fx + 24, t.fy - 18);
+  const pxPan = t.w / 2 + (wx + camPan.cx) * camPan.scale;
+  const pyPan = t.h / 2 + (wy + camPan.cy) * camPan.scale;
+  check(t.name + '-pinch-pan-track', Math.hypot(pxPan - (t.fx + 24), pyPan - (t.fy - 18)) <= 1e-6);
+
+  // BVA min / max / adversarial NaN clamps:
+  const hi = m.zoomAroundPoint(cam0, 1e9, t.fx, t.fy, t.w, t.h, t.base, t.min, t.max);
+  const lo = m.zoomAroundPoint(cam0, 1e-9, t.fx, t.fy, t.w, t.h, t.base, t.min, t.max);
+  const bad = m.zoomAroundPoint(cam0, NaN, t.fx, t.fy, t.w, t.h, t.base, t.min, t.max);
+  check(t.name + '-clamp-hi', hi.zoom === t.max && Number.isFinite(hi.cx) && Number.isFinite(hi.cy));
+  check(t.name + '-clamp-lo', lo.zoom === t.min && Number.isFinite(lo.cx) && Number.isFinite(lo.cy));
+  check(t.name + '-clamp-nan', bad.zoom === 1.0 && Number.isFinite(bad.cx) && Number.isFinite(bad.cy));
+}
+
+console.log(JSON.stringify(results));
+"#;
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let driver = tmp.path().join("focal_zoom.mjs");
+    std::fs::write(&driver, script).expect("write driver");
+    let out = node()
+        .arg(driver.to_str().unwrap())
+        .arg(repo_root().join("web/math.js").to_str().unwrap())
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "focal zoom driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).expect("json");
+    for r in &results {
+        assert!(
+            r["ok"].as_bool().expect("ok"),
+            "TC-029-010/011 case {} failed: {}",
+            r["label"],
+            r["detail"]
+        );
+    }
+}
+
+/// TC-029-009, TC-029-013, TC-029-014, TC-029-015, TC-029-016:
+/// End-to-end controller seam test driving REAL `web/app.js` against a REAL
+/// `web::spawn_server` seeded with 3-state liveness (`true`, `null`, `false`):
+///   * 3-state spectral vs `--sb-anomaly` (`#6e7688`) canvas draw & tooltip labels,
+///   * `18 px` touch halo (`>= 22 px` radius) vs `14 px` mouse precision hit-test,
+///   * `#system=` deep-link restoration, out-of-range ancestor stop, and invalid-hash reset,
+///   * unprobed entry (`anomaly == false`) -> offline probe transition + continuous Kepler motion.
+#[test]
+fn tc_029_009_013_014_015_016_controller_deep_link_touch_and_liveness_seam() {
+    use starbitrage::daemon::config::WebConfig;
+    use starbitrage::daemon::galaxy::{
+        self, DiscoveredSystemRecord, SystemLegitimacyProof, GALAXY_ANNOUNCE_DOMAIN,
+    };
+    use starbitrage::daemon::identity::NodeIdentity;
+    use starbitrage::daemon::web;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("chunk3_seam.db");
+    {
+        let conn = starbitrage::storage::init_db(db_path.to_str().unwrap()).expect("init v8 db");
+        drop(conn);
+    }
+
+    let id_local = NodeIdentity::generate().expect("local id");
+    let id_unprobed = NodeIdentity::generate().expect("unprobed id");
+    let id_offline = NodeIdentity::generate().expect("offline id");
+
+    // Find a deterministic genome for `id_local` that has a planet with a Moon.
+    let pk_local = starbitrage::daemon::entropy::pubkey_from_identity(&id_local).expect("pk");
+    let mut local_genome = Vec::new();
+    for i in 0..64u32 {
+        let g = starbitrage::crypto::shake256(format!("tc029-local-{i}").as_bytes(), 128);
+        let sys = starbitrage::genesis::reconstruct_system_from_genome("OnlineStar", &g, &pk_local)
+            .expect("reconstruct");
+        if sys.planets.iter().any(|p| {
+            p.moons
+                .iter()
+                .any(|m| m.body_type == starbitrage::genesis::moon::SubOrbitalBodyType::Moon)
+        }) {
+            local_genome = g;
+            break;
+        }
+    }
+    assert!(!local_genome.is_empty(), "found moon-bearing genome");
+
+    let seed_row = |conn: &rusqlite::Connection,
+                    ident: &NodeIdentity,
+                    name: &str,
+                    genome: Vec<u8>| -> String {
+        let secret = starbitrage::daemon::entropy::secret_from_identity(ident).expect("sec");
+        let pk = starbitrage::daemon::entropy::pubkey_from_identity(ident).expect("pk");
+        let sid = galaxy::derive_system_id(&genome, &pk);
+        let mut ann = galaxy::GalaxySystemAnnouncement {
+            system_id: sid.clone(),
+            name: name.to_string(),
+            status: "fallow".to_string(),
+            host_peer_id: galaxy::peer_id_from_ed25519_pubkey(&pk).expect("peer"),
+            host_node_pubkey: pk,
+            genesis_pubkey: pk,
+            star_genome: genome,
+            homeworld_name: None,
+            homeworld_orbital_index: None,
+            species_name: None,
+            created_at: 1_798_300_000,
+            announce_timestamp: 1_798_300_000,
+            is_live_ceremony: false,
+            proof: SystemLegitimacyProof::BootstrapSeed {
+                entropy_pool: starbitrage::crypto::shake256(name.as_bytes(), 48),
+                seed_pubkey: pk,
+                nonce: vec![0x42u8; 16],
+            },
+            host_signature: Vec::new(),
+        };
+        let payload = galaxy::galaxy_announce_payload(&ann);
+        ann.host_signature =
+            starbitrage::crypto::sign(&secret, GALAXY_ANNOUNCE_DOMAIN, &payload).to_vec();
+        let rec = DiscoveredSystemRecord::from_verified_announcement(&ann, "galactic_seed", 1_798_300_100)
+            .expect("rec");
+        galaxy::upsert_discovered_system(conn, &rec).expect("upsert");
+        sid
+    };
+
+    let (sid_online, sid_unprobed, sid_offline) = {
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let s_on = seed_row(&conn, &id_local, "OnlineStar", local_genome);
+        galaxy::touch_discovered_liveness(&conn, &s_on, true, 1_798_300_500_000).expect("stamp on");
+        let s_un = seed_row(
+            &conn,
+            &id_unprobed,
+            "UnprobedStar",
+            starbitrage::crypto::shake256(b"tc029-unprobed-star", 128),
+        );
+        let s_off = seed_row(
+            &conn,
+            &id_offline,
+            "OfflineStar",
+            starbitrage::crypto::shake256(b"tc029-offline-star", 128),
+        );
+        galaxy::touch_discovered_liveness(&conn, &s_off, false, 1_798_300_500_000).expect("stamp off");
+        (s_on, s_un, s_off)
+    };
+
+    let db = std::sync::Arc::new(std::sync::Mutex::new(
+        rusqlite::Connection::open(&db_path).expect("server db"),
+    ));
+    let bus = galaxy::galaxy_event_bus();
+    let web_cfg = WebConfig {
+        enabled: true,
+        listen_addr: "127.0.0.1:0".to_string(),
+        cors_origins: vec![],
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut handle = rt
+        .block_on(web::spawn_server(&web_cfg, db, bus, id_local.peer_id.to_string()))
+        .expect("spawn");
+    let addr = handle.local_addr;
+    let mut probe_rx = handle.take_probe_rx();
+    // Answer any `/clock` probe immediately as offline (`online: false`) so
+    // TC-029-016 verifies `null -> false` without waiting for the 5 s backstop.
+    let sid_on_clone = sid_online.clone();
+    rt.spawn(async move {
+        while let Some(cmd) = probe_rx.recv().await {
+            let is_local_on = cmd.system_id == sid_on_clone;
+            let _ = cmd.reply.send(web::ClockProbeAnswer {
+                online: is_local_on,
+                host_unix_ms: if is_local_on { Some(1_798_300_500_000) } else { None },
+                rtt_ms: if is_local_on { Some(2) } else { None },
+                clock_offset_ms: 0,
+                checked_at_ms: 1_798_300_500_000,
+            });
+        }
+    });
+
+    let driver = format!(
+        r#"
+globalThis.__STARBITRAGE_NO_BOOT__ = true;
+const SID_ON = {sid_on:?};
+const SID_UN = {sid_un:?};
+const SID_OFF = {sid_off:?};
+
+const elements = new Map();
+function stubEl(id) {{
+  if (!elements.has(id)) {{
+    elements.set(id, {{
+      id, hidden: false, innerHTML: '', textContent: '', value: '',
+      style: {{}},
+      setAttribute() {{}},
+      classList: {{
+        set: new Set(),
+        add(c) {{ this.set.add(c); }},
+        remove(c) {{ this.set.delete(c); }},
+        toggle(c, on) {{
+          const next = on === undefined ? !this.set.has(c) : Boolean(on);
+          if (next) this.set.add(c); else this.set.delete(c);
+          return next;
+        }},
+        contains(c) {{ return this.set.has(c); }},
+      }},
+      addEventListener() {{}},
+      append() {{}},
+    }});
+  }}
+  return elements.get(id);
+}}
+
+const drawnCircles = [];
+let lastArc = null;
+const ctxStub = {{
+  fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, font: '',
+  setTransform() {{}}, fillRect() {{}}, beginPath() {{ lastArc = null; }},
+  arc(x, y, r) {{ lastArc = {{ x, y, r }}; }},
+  fill() {{
+    if (lastArc && typeof this.fillStyle === 'string') {{
+      drawnCircles.push({{ ...lastArc, color: this.fillStyle.toLowerCase() }});
+    }}
+  }},
+  stroke() {{}}, moveTo() {{}}, lineTo() {{}}, closePath() {{}},
+  save() {{}}, restore() {{}}, clip() {{}}, ellipse() {{}},
+  quadraticCurveTo() {{}}, translate() {{}}, rotate() {{}}, scale() {{}},
+  createRadialGradient() {{ return {{ addColorStop() {{}} }}; }},
+  createLinearGradient() {{ return {{ addColorStop() {{}} }}; }},
+  fillText() {{}},
+}};
+const canvasListeners = new Map();
+const canvasStub = {{
+  width: 1280, height: 800,
+  getContext: () => ctxStub,
+  addEventListener(type, fn) {{
+    if (!canvasListeners.has(type)) canvasListeners.set(type, []);
+    canvasListeners.get(type).push(fn);
+  }},
+  setPointerCapture() {{}}, releasePointerCapture() {{}},
+}};
+// TC-029-014 BVA driver: dispatch synthetic pointer gestures into the REAL
+// app.js pointer state machine registered on the canvas stub.
+const firePointer = (type, ev) => {{
+  for (const fn of canvasListeners.get(type) || []) fn(ev);
+}};
+
+globalThis.window = {{
+  innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
+  location: {{ origin: 'http://127.0.0.1:{port}', pathname: '/galaxy', search: '', hash: '' }},
+  history: {{
+    replaceState(_s, _t, url) {{
+      const idx = String(url).indexOf('#');
+      globalThis.window.location.hash = idx >= 0 ? String(url).slice(idx) : '';
+    }},
+  }},
+  addEventListener() {{}},
+}};
+globalThis.document = {{
+  getElementById: (id) => (id === 'orrery' ? canvasStub : stubEl(id)),
+  createElement: () => stubEl('tmp-' + Math.random()),
+  body: stubEl('body'),
+  readyState: 'complete',
+  addEventListener() {{}},
+}};
+globalThis.requestAnimationFrame = () => {{}};
+
+const {{ pathToFileURL }} = await import('node:url');
+const app = await import(pathToFileURL(process.argv[2]).href);
+const m = await import(pathToFileURL(process.argv[3]).href);
+const results = [];
+const check = (label, ok, detail = '') => results.push({{ label, ok, detail }});
+
+await app.loadAll();
+const sOn = app.state.systemsById.get(SID_ON);
+const sUn = app.state.systemsById.get(SID_UN);
+const sOff = app.state.systemsById.get(SID_OFF);
+check('3state-api-values', sOn.online === true && sUn.online === null && sOff.online === false,
+  JSON.stringify([sOn.online, sUn.online, sOff.online]));
+
+// TC-029-015: Tier-0 spectral colors vs --sb-anomaly (#6e7688) & tooltip labels.
+drawnCircles.length = 0;
+app.state.systems.length = 0;
+app.state.systems.push(sOn, sUn, sOff);
+app.drawGalaxy(1_798_301_000_000);
+
+const findCoreColor = (sys) => {{
+  const pt = app.worldToScreen(sys.position.x, sys.position.y, sys.position.z);
+  const hit = drawnCircles.find((c) => Math.abs(c.r - 2.6) < 0.05 && Math.hypot(c.x - pt.px, c.y - pt.py) < 0.5);
+  return hit ? hit.color : null;
+}};
+const cOn = findCoreColor(sOn);
+const cUn = findCoreColor(sUn);
+const cOff = findCoreColor(sOff);
+check('tc029-015-online-spectral', cOn !== null && cOn !== '#6e7688', String(cOn));
+check('tc029-015-unprobed-not-dimmed', cUn !== null && cUn !== '#6e7688', String(cUn));
+check('tc029-015-offline-anomaly-slate', cOff === '#6e7688', String(cOff));
+
+const pOn = app.worldToScreen(sOn.position.x, sOn.position.y, sOn.position.z);
+const pUn = app.worldToScreen(sUn.position.x, sUn.position.y, sUn.position.z);
+const pOff = app.worldToScreen(sOff.position.x, sOff.position.y, sOff.position.z);
+app.hover({{ clientX: pOn.px, clientY: pOn.py }});
+check('tooltip-locked', stubEl('tooltip').innerHTML.includes('>LOCKED<'), stubEl('tooltip').innerHTML);
+app.hover({{ clientX: pUn.px, clientY: pUn.py }});
+check('tooltip-unprobed', stubEl('tooltip').innerHTML.includes('>UNPROBED<') && !stubEl('tooltip').innerHTML.includes('ANOMALY'), stubEl('tooltip').innerHTML);
+app.hover({{ clientX: pOff.px, clientY: pOff.py }});
+check('tooltip-offline', stubEl('tooltip').innerHTML.includes('OFFLINE (ANOMALY)'), stubEl('tooltip').innerHTML);
+
+// TC-029-013 & TC-029-014: 18 px offset misses 14 px mouse hit but hits 22 px touch halo.
+const mouseMiss = app.hitTest(pOn.px + 18, pOn.py, 'mouse');
+const touchHit = app.hitTest(pOn.px + 18, pOn.py, 'touch');
+check('touch-halo-vs-mouse', mouseMiss === null && touchHit?.sys?.system_id === SID_ON,
+  JSON.stringify({{ mouseMiss, touchHit: touchHit?.sys?.system_id }}));
+
+// TC-029-009: Deep-link restoration (Tier 3 moon leaf, out-of-range planet, unknown hex).
+const detailRes = await (await fetch('http://127.0.0.1:{port}/api/v1/systems/' + SID_ON)).json();
+const pIdx = detailRes.planets.findIndex((p) => (p.sub_orbital_bodies || []).some((b) => b.body_type === 'Moon'));
+const mIdx = detailRes.planets[pIdx].sub_orbital_bodies.findIndex((b) => b.body_type === 'Moon');
+const targetHash = '#system=' + SID_ON + '&planet=' + pIdx + '&sub=' + mIdx;
+await app.restoreDeepLink(targetHash);
+check('deeplink-cold-tier3',
+  app.state.nav.tier === m.TIER.LEAF &&
+  app.state.nav.breadcrumb.length === 4 &&
+  globalThis.window.location.hash === targetHash,
+  globalThis.window.location.hash);
+
+await app.restoreDeepLink('#system=' + SID_ON + '&planet=999');
+check('deeplink-out-of-range-stops-t1',
+  app.state.nav.tier === m.TIER.STAR_SYSTEM &&
+  globalThis.window.location.hash === '#system=' + SID_ON,
+  globalThis.window.location.hash);
+
+await app.restoreDeepLink('#system=ffffffffffffffffffffffffffffffff');
+check('deeplink-unknown-clears-hash',
+  app.state.nav.tier === m.TIER.GALAXY &&
+  globalThis.window.location.hash === '',
+  globalThis.window.location.hash);
+
+// TC-029-014 BVA (AC4 / Step 6 QA Blocker 3): touch short-tap slop boundary.
+// An 11px-drift tap is still a TAP (drift < TOUCH_TAP_SLOP_PX = 12px) and
+// drills down to Tier 1, while a 12.5px move arms the pan anchor
+// (drift >= TOUCH_TAP_SLOP_PX) and pans WITHOUT drilling down.
+app.fitActiveTier();
+app.hitRegistryEntries().length = 0;
+app.drawGalaxy(1_798_301_000_000);
+const pTap = app.worldToScreen(sOn.position.x, sOn.position.y, sOn.position.z);
+firePointer('pointerdown', {{ pointerId: 41, pointerType: 'touch', clientX: pTap.px, clientY: pTap.py, button: 0 }});
+firePointer('pointermove', {{ pointerId: 41, pointerType: 'touch', clientX: pTap.px + 11, clientY: pTap.py }});
+firePointer('pointerup', {{ pointerId: 41, pointerType: 'touch', clientX: pTap.px + 11, clientY: pTap.py }});
+check('tc029-014-tap-11px-drills-down',
+  app.state.nav.tier === m.TIER.STAR_SYSTEM,
+  'tier=' + app.state.nav.tier);
+
+app.jumpTo(0);
+app.fitActiveTier();
+const cxBeforePan = app.state.camera.cx;
+const pPan = app.worldToScreen(sOn.position.x, sOn.position.y, sOn.position.z);
+firePointer('pointerdown', {{ pointerId: 42, pointerType: 'touch', clientX: pPan.px, clientY: pPan.py, button: 0 }});
+firePointer('pointermove', {{ pointerId: 42, pointerType: 'touch', clientX: pPan.px + 12.5, clientY: pPan.py }});
+firePointer('pointerup', {{ pointerId: 42, pointerType: 'touch', clientX: pPan.px + 12.5, clientY: pPan.py }});
+const panDxCx = Math.abs(app.state.camera.cx - cxBeforePan);
+check('tc029-014-move-12.5px-pans-not-drills',
+  app.state.nav.tier === m.TIER.GALAXY && panDxCx > 0,
+  'tier=' + app.state.nav.tier + ' panDx=' + panDxCx);
+
+// TC-029-016: Unprobed entry stays non-anomaly initially, transitions to anomaly
+// after offline `/clock`, and keeps Keplerian planets moving smoothly.
+sUn.online = null;
+app.selectStarSystem(SID_UN);
+check('unprobed-entry-no-false-flash', app.state.anomaly === false);
+await app.probeClockOnce(SID_UN);
+check('offline-probe-activates-anomaly', app.state.anomaly === true && sUn.online === false && !stubEl('anomaly-banner').hidden);
+
+app.hitRegistryEntries().length = 0;
+await app.drawStarSystem(1_798_301_000_000);
+const pos1 = app.hitRegistryEntries().find((e) => e.dispatch?.kind === 'orbital-body');
+app.hitRegistryEntries().length = 0;
+await app.drawStarSystem(1_798_301_000_000 + 86_400_000 * 15);
+const pos2 = app.hitRegistryEntries().find((e) => e.dispatch?.kind === 'orbital-body');
+check('kepler-moves-while-offline',
+  pos1 && pos2 && Math.hypot(pos2.mx - pos1.mx, pos2.my - pos1.my) > 0.5,
+  JSON.stringify([pos1, pos2]));
+
+app.jumpTo(0);
+check('unwind-t0-clears-anomaly-and-hash', app.state.anomaly === false && globalThis.window.location.hash === '');
+
+console.log(JSON.stringify(results));
+"#,
+        sid_on = sid_online,
+        sid_un = sid_unprobed,
+        sid_off = sid_offline,
+        port = addr.port(),
+    );
+
+    let driver_path = tmp.path().join("chunk3_seam.mjs");
+    std::fs::write(&driver_path, driver).expect("write driver");
+    let out = node()
+        .arg(driver_path.to_str().unwrap())
+        .arg(repo_root().join("web/app.js").to_str().unwrap())
+        .arg(repo_root().join("web/math.js").to_str().unwrap())
+        .output()
+        .expect("run node");
+    handle.shutdown();
+    assert!(
+        out.status.success(),
+        "chunk3 seam driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).expect("json");
+    for r in &results {
+        assert!(
+            r["ok"].as_bool().expect("ok"),
+            "chunk3 seam case {} failed: {}",
+            r["label"],
+            r["detail"]
+        );
+    }
+}
+
+/// Helper & test for the 5-system multi-viewport Playwright fixture (`TC-029-017..020`).
+///
+/// Always validates 5 signed systems (3 `online: true` including a ring+moon
+/// planet, 1 `online: null` unprobed, and 1 `online: false` offline anomaly)
+/// in a sandboxed `TempDir`; when `STARBITRAGE_PLAYWRIGHT_SEED_DB` is set by
+/// `verify_playwright_hud.py`, populates that target `starbitrage.db` and writes
+/// `<db>.manifest.json` for live `sbd --web` browser verification.
+#[test]
+fn tc_029_playwright_seed_fixture_validates_five_system_catalog() {
+    use starbitrage::daemon::galaxy::{
+        self, DiscoveredSystemRecord, SystemLegitimacyProof, GALAXY_ANNOUNCE_DOMAIN,
+    };
+    use starbitrage::daemon::identity::NodeIdentity;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let target_db = match std::env::var("STARBITRAGE_PLAYWRIGHT_SEED_DB") {
+        Ok(raw) if !raw.trim().is_empty() => std::path::PathBuf::from(raw),
+        _ => tmp.path().join("fixture.db"),
+    };
+    let conn = starbitrage::storage::init_db(target_db.to_str().unwrap()).expect("open/init v8 db");
+
+    // Deterministically pick a rich genome with BOTH a RingSegment and a Moon.
+    let id_primary = NodeIdentity::generate().expect("id primary");
+    let pk_primary = starbitrage::daemon::entropy::pubkey_from_identity(&id_primary).expect("pk");
+    let mut rich_genome = Vec::new();
+    let mut moon_planet_idx = 0usize;
+    let mut moon_sub_idx = 0usize;
+    for i in 0..96u32 {
+        let g = starbitrage::crypto::shake256(format!("pw-aurelia-{i}").as_bytes(), 128);
+        let sys = starbitrage::genesis::reconstruct_system_from_genome(
+            "Aurelia Prime", &g, &pk_primary,
+        ).expect("reconstruct");
+        if let Some((p_idx, planet)) = sys.planets.iter().enumerate().find(|(_, p)| {
+            p.moons.iter().any(|m| m.body_type == starbitrage::genesis::moon::SubOrbitalBodyType::RingSegment)
+                && p.moons.iter().any(|m| m.body_type == starbitrage::genesis::moon::SubOrbitalBodyType::Moon)
+        }) {
+            let s_idx = planet.moons.iter().position(|m| {
+                m.body_type == starbitrage::genesis::moon::SubOrbitalBodyType::Moon
+            }).expect("moon idx");
+            rich_genome = g;
+            moon_planet_idx = p_idx;
+            moon_sub_idx = s_idx;
+            break;
+        }
+    }
+    assert!(!rich_genome.is_empty(), "found rich ring+moon genome");
+
+    let insert_signed = |ident: &NodeIdentity, name: &str, genome: Vec<u8>, state: Option<bool>| -> String {
+        let secret = starbitrage::daemon::entropy::secret_from_identity(ident).expect("sec");
+        let pk = starbitrage::daemon::entropy::pubkey_from_identity(ident).expect("pk");
+        let sid = galaxy::derive_system_id(&genome, &pk);
+        let mut ann = galaxy::GalaxySystemAnnouncement {
+            system_id: sid.clone(),
+            name: name.to_string(),
+            status: "galactic_seed".to_string(),
+            host_peer_id: galaxy::peer_id_from_ed25519_pubkey(&pk).expect("peer"),
+            host_node_pubkey: pk,
+            genesis_pubkey: pk,
+            star_genome: genome,
+            homeworld_name: None,
+            homeworld_orbital_index: None,
+            species_name: None,
+            created_at: 1_798_300_000,
+            announce_timestamp: 1_798_300_000,
+            is_live_ceremony: false,
+            proof: SystemLegitimacyProof::BootstrapSeed {
+                entropy_pool: starbitrage::crypto::shake256(name.as_bytes(), 48),
+                seed_pubkey: pk,
+                nonce: vec![0x55u8; 16],
+            },
+            host_signature: Vec::new(),
+        };
+        let payload = galaxy::galaxy_announce_payload(&ann);
+        ann.host_signature =
+            starbitrage::crypto::sign(&secret, GALAXY_ANNOUNCE_DOMAIN, &payload).to_vec();
+        let rec = DiscoveredSystemRecord::from_verified_announcement(&ann, "galactic_seed", 1_798_300_120)
+            .expect("rec");
+        galaxy::upsert_discovered_system(&conn, &rec).expect("upsert");
+        if let Some(is_on) = state {
+            galaxy::touch_discovered_liveness(&conn, &sid, is_on, 1_798_300_500_000).expect("touch");
+        }
+        sid
+    };
+
+    let sid_aurelia = insert_signed(&id_primary, "Aurelia Prime", rich_genome, Some(true));
+    let sid_vega = insert_signed(
+        &NodeIdentity::generate().expect("id2"),
+        "Vega Meridian",
+        starbitrage::crypto::shake256(b"pw-vega-meridian-seed", 128),
+        Some(true),
+    );
+    let sid_rigel = insert_signed(
+        &NodeIdentity::generate().expect("id3"),
+        "Rigel Outpost",
+        starbitrage::crypto::shake256(b"pw-rigel-outpost-seed", 128),
+        Some(true),
+    );
+    let sid_unprobed = insert_signed(
+        &NodeIdentity::generate().expect("id4"),
+        "Cygnus Unprobed",
+        starbitrage::crypto::shake256(b"pw-cygnus-unprobed-seed", 128),
+        None,
+    );
+    let sid_offline = insert_signed(
+        &NodeIdentity::generate().expect("id5"),
+        "Erebus Anomaly",
+        starbitrage::crypto::shake256(b"pw-erebus-anomaly-seed", 128),
+        Some(false),
+    );
+
+    let all = galaxy::catalog_announcements(&conn).expect("catalog");
+    assert!(all.len() >= 5, "expected >= 5 catalog announcements");
+    for a in &all {
+        let payload = galaxy::galaxy_announce_payload(a);
+        let sig: [u8; 64] = a.host_signature.as_slice().try_into().expect("64-byte sig");
+        assert!(
+            starbitrage::crypto::verify(&a.host_node_pubkey, GALAXY_ANNOUNCE_DOMAIN, &payload, &sig),
+            "catalog announcement signature must verify"
+        );
+    }
+
+    if std::env::var("STARBITRAGE_PLAYWRIGHT_SEED_DB").is_ok() {
+        let manifest_path = format!("{}.manifest.json", target_db.display());
+        let manifest = serde_json::json!({
+            "online_system_id": sid_aurelia,
+            "vega_system_id": sid_vega,
+            "rigel_system_id": sid_rigel,
+            "unprobed_system_id": sid_unprobed,
+            "offline_system_id": sid_offline,
+            "moon_planet_idx": moon_planet_idx,
+            "moon_sub_idx": moon_sub_idx,
+        });
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap())
+            .expect("write manifest");
     }
 }

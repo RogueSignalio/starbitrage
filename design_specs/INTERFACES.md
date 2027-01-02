@@ -2,8 +2,8 @@
 
 *Design document for all interfaces in the Starbitrage game system*
 
-**Version:** 0.10 (updated for implemented v0.10.0 — Issue #16 Star System Visualizer: read-only [web] HTTP+WS server, wire 1.1.0 minor bump with 1.0.0 floor, SQLite schema v7 discovered_systems; prior: v0.9.2 — Issue #120 clean-slate public cutover: Galactic Center `starbitrage.roguesignal.io` (same PeerId) + public repo `RogueSignalio/starbitrage`, #128 deterministic keepalive re-seed; v0.9.1 polish: #125 last_connection_type & null disconnected connection_type, #108 startup prune peer retention; #112 Starbitrage rebrand & unified protocol 1.0.0, #119 data-dir PID default, #116/#117 NAT & relay fixes)
-**Last Updated:** 2026-12-26
+**Version:** 0.10 (updated for implemented v0.10.1 — Issues #29/#32/#33 observatory landing page at `GET /`, dedicated `GET /galaxy` visualizer route with `#system=` deep links and mobile-first touch/camera HUD, 3-state `online: true|false|null` on-demand liveness REST contract, SQLite schema v8 signed-payload preservation columns; v0.10.0 — Issue #16 Star System Visualizer: read-only [web] HTTP+WS server, wire 1.1.0 minor bump with 1.0.0 floor, SQLite schema v7 discovered_systems; prior: v0.9.2 — Issue #120 clean-slate public cutover: Galactic Center `starbitrage.roguesignal.io` (same PeerId) + public repo `RogueSignalio/starbitrage`, #128 deterministic keepalive re-seed; v0.9.1 polish: #125 last_connection_type & null disconnected connection_type, #108 startup prune peer retention; #112 Starbitrage rebrand & unified protocol 1.0.0, #119 data-dir PID default, #116/#117 NAT & relay fixes)
+**Last Updated:** 2027-01-02
 
 ---
 
@@ -388,20 +388,22 @@ The daemon validates that the species pubkey was derived from this node's key. F
 | Player (TCP/WS) | 50 req/sec | Per connection |
 | Read-only | 20 req/sec | Per connection |
 
-### 5.6 Read-Only Star System Visualizer (HTTP + WebSocket, Implemented in v0.10.0 — Issue #16)
+### 5.6 Read-Only Observatory: Landing Page & Star System Visualizer (HTTP + WebSocket, Implemented in v0.10.0 / v0.10.1 — Issues #16, #29, #32, #33)
 
-Alongside the planned JSON-RPC 2.0 gameplay API above, `v0.10.0` ships a built-in, strictly read-only `axum 0.8` HTTP + WebSocket visualizer (`src/daemon/web.rs`). It is **disabled by default** (`[web] enabled = false`) and enabled via config or `sbd --web` / `sbd --web-listen <ADDR:PORT>`.
+Alongside the planned JSON-RPC 2.0 gameplay API above, `v0.10.0` ships a built-in, strictly read-only `axum 0.8` HTTP + WebSocket visualizer (`src/daemon/web.rs`), extended in `v0.10.1` with the observatory landing page, the dedicated `/galaxy` route, and the 3-state on-demand liveness contract. It is **disabled by default** (`[web] enabled = false`) and enabled via config or `sbd --web` / `sbd --web-listen <ADDR:PORT>`.
 
-- **Methods:** `GET` only (`OPTIONS` preflight routes are registered only when `cors_origins` is non-empty); all mutating methods return `405 Method Not Allowed`.
+- **Methods:** `GET` only (`OPTIONS` preflight routes are registered only when `cors_origins` is non-empty); all mutating methods return `405 Method Not Allowed`. All HTML routes carry `Cache-Control: no-cache`.
 - **Routes:**
-  - `GET /` (plus `/styles.css`, `/app.js`, `/math.js`, `/favicon.svg`, `/assets/{file}`) — embedded zero-bundler `web/` UI (`include_bytes!`, Deep-Space Observatory design system in `DESIGN.md`)
+  - `GET /` / `GET /index.html` — Deep-Space Observatory landing page (`web/index.html` + `web/landing.js`: live status pill, observatory pillars, copyable quick-start strip)
+  - `GET /galaxy` / `GET /galaxy.html` — the 4-tier Star System Visualizer on its own route, with shareable `#system=<32-hex>[&planet=<idx>][&sub=<idx>][&leaf=star|planet]` deep links and the mobile-first touch/camera HUD
+  - Static assets: `/landing.js`, `/styles.css`, `/app.js`, `/math.js`, `/favicon.svg`, `/assets/{file}` — embedded zero-bundler `web/` assets (`include_bytes!`, Deep-Space Observatory design system in `DESIGN.md`)
   - `GET /api/v1/meta` — daemon version and galaxy geometry constants
-  - `GET /api/v1/galaxy` — `{ server_unix_ms, systems: [...] }` galaxy catalog projection
-  - `GET /api/v1/systems/{system_id}` — strict 32-hex system lookup
-  - `GET /api/v1/systems/{system_id}/clock` — on-demand signed clock & liveness probe over `/starbitrage/system` (5 s per-system coalescing window)
-  - `GET /ws/v1/events` — WebSocket event stream (`welcome` frame, coalesced `watch_system` subscriptions with shared 30 s periodic probes, 16 KiB inbound frame cap)
+  - `GET /api/v1/galaxy` — `{ server_unix_ms, systems: [...] }` galaxy catalog projection; each row's `online` is a 3-state value: `true` (probed or locally hosted — known online), `false` (probed offline), or an explicit JSON `null` (never probed — strictly never conflated with offline)
+  - `GET /api/v1/systems/{system_id}` — strict 32-hex system lookup; `v0.10.1` adds the `liveness` object: `{ "online": true|false|null, "probed": bool, "last_seen_online_at": ms|null, "last_probed_at": ms|null }` (a locally hosted system always resolves `online: true` / `probed: true`), and `genesis_lineage.created_at` reads the signed `origin_created_at` (SQLite schema `v8`) rather than the local discovery time
+  - `GET /api/v1/systems/{system_id}/clock` — on-demand signed clock & liveness probe over `/starbitrage/system` (5 s per-system single-flight coalescing window; always `200 OK` — a stalled or unanswerable probe synthesizes `online: false` and never a `504`)
+  - `GET /ws/v1/events` — WebSocket event stream (`welcome` frame, coalesced `watch_system` subscriptions with refcounted shared 30 s periodic probes of exactly the one watched system — zero background galaxy sweeps, 16 KiB inbound frame cap; `genesis_ceremony` beams are suppressed on bulk `SyncCatalog` catch-up and startup local sync while live gossip and `genesis.keep` still fire them)
 - **Security boundary:** Zero access to node keys, keystore passphrases, or admin RPCs. Peer IDs, IP multiaddrs, relay counts, and peer-capacity metrics are never serialized in `/api/v1/*` or `/ws/v1/events` payloads.
-- **Standalone `web/` portability:** When hosted from a separate origin, add that origin to `[web] cors_origins` and open the UI with `?backend=https://<daemon-host>` (only `http`/`https` schemes are accepted; otherwise it falls back to same-origin).
+- **Standalone `web/` portability:** When hosted from a separate origin, add that origin to `[web] cors_origins` and open the UI with `?backend=https://<daemon-host>` (only `http`/`https` schemes are accepted; otherwise it falls back to same-origin; the parameter is preserved across every `/` ↔ `/galaxy` navigation).
 
 ---
 
@@ -552,12 +554,12 @@ sbadmin network peers --json --pretty    # Pretty-printed JSON
 | Backup | Archives `~/.starbitrage/` data directory |
 | Logs | `journalctl` wrapper |
 
-**`node.status` response schema (implemented as of v0.10.0):**
+**`node.status` response schema (implemented as of v0.10.1):**
 ```json
 {
   "peer_id": "12D3KooW...",
   "peer_count": 3,
-  "version": "0.10.0",
+  "version": "0.10.1",
   "protocol_version": "1.1.0",
   "nat_status": "Private",
   "reachability": "outbound-only",
@@ -571,7 +573,7 @@ sbadmin network peers --json --pretty    # Pretty-printed JSON
 ```
 `mode` was removed in issue #89 (U2). `nat_status` is `"unknown"`, `"Public(<addr>)"`, or `"Private"` (Issue #47). `reachability` (`"unknown"` | `"direct"` | `"hole-punched"` | `"outbound-only"`), `relay_reservations_max`, `active_relay_addrs` (maintaining parity across multi-IP/DNS relays, #116), and `pending_pre_handshake` (#102 pre-handshake staging depth) were added in Issues #111 and #102; `protocol_version` moved to the unified `"1.0.0"` `/starbitrage/*` suite in v0.9.0 (#112 A4) and minor-bumped to `"1.1.0"` in v0.10.0 (#16, `MIN_PROTOCOL_VERSION = "1.0.0"`, adding `/starbitrage/galaxy` and `/starbitrage/system`).
 
-**`node.peers` response schema (implemented as of v0.10.0; schema unchanged since v0.9.1):**
+**`node.peers` response schema (implemented as of v0.10.1; schema unchanged since v0.9.1):**
 ```json
 [
   {

@@ -20,7 +20,11 @@ use tracing::{error, info};
 /// `MIGRATIONS`.
 ///
 /// v7 (issue #16): additive `discovered_systems` galaxy-map catalog.
-pub const CURRENT_SCHEMA_VERSION: i32 = 7;
+/// v8 (issues #30/#32/#33): additive `discovered_systems` columns that
+/// preserve the signed galaxy-announcement fields (`origin_created_at`,
+/// `origin_is_live_ceremony`) and carry the liveness probe timestamp
+/// (`last_probed_at`) for the 3-state on-demand liveness model.
+pub const CURRENT_SCHEMA_VERSION: i32 = 8;
 
 /// Description of one schema migration step.
 #[derive(Debug, Clone)]
@@ -79,6 +83,12 @@ pub const MIGRATIONS: &[Migration] = &[
         to_version: 7,
         name: "add discovered systems catalog",
         apply: migrate_v6_to_v7,
+    },
+    Migration {
+        from_version: 7,
+        to_version: 8,
+        name: "preserve signed galaxy announcement fields and liveness probe timestamp",
+        apply: migrate_v7_to_v8,
     },
 ];
 
@@ -250,9 +260,30 @@ pub fn create_fresh_schema(conn: &mut Connection) -> Result<()> {
         .context("failed to begin transaction for fresh schema creation")?;
 
     create_baseline_schema(&tx).context("failed to create baseline schema")?;
-    create_migration_schema_v3(&tx).context("failed to create migration audit schema")?;
+    // WHY replay the v1/v2/v3 audit-table statement sequence instead of a
+    // single 4-column CREATE (SE #1715, TC-030-001): SQLite stores
+    // `sqlite_master.sql` from the issued statement but REWRITES it (via
+    // its own parse-tree regeneration) after every
+    // `ALTER TABLE .. ADD COLUMN`.  A hand-written 4-column CREATE for
+    // `schema_migrations` therefore stores DIFFERENT bytes than the v1
+    // 3-column CREATE followed by the `details` ALTER — and a fresh v8
+    // database would no longer be bit-for-bit identical to a migrated
+    // v7 -> v8 database.  Issuing the exact same statement sequence as
+    // the migration path keeps both byte-identical.
+    create_schema_migrations_v1_table(&tx)
+        .context("failed to create schema_migrations audit schema")?;
+    add_schema_migrations_details_column(&tx)
+        .context("failed to add schema_migrations details column")?;
+    create_schema_migrations_applied_at_index(&tx)
+        .context("failed to add schema_migrations applied_at index")?;
     create_sighting_ledger_schema(&tx).context("failed to create sighting-ledger schema")?;
     create_discovered_systems_schema(&tx).context("failed to create discovered-systems schema")?;
+
+    // v8 (issues #30/#32/#33): the SAME helper the v7 -> v8 migration runs —
+    // fresh databases and migrated databases must end up with identical
+    // `discovered_systems` DDL (TC-030-001 bit-for-bit parity).
+    apply_discovered_systems_v8_columns(&tx)
+        .context("failed to add discovered-systems v8 columns")?;
 
     // Bring the genesis_certificates table to its current shape (status column
     // + CHECK constraint) using the same upgrade steps as the migration path.
@@ -311,29 +342,14 @@ fn create_sighting_ledger_schema(tx: &Transaction) -> SqlResult<()> {
     Ok(())
 }
 
-/// Current-state migration audit schema (version 3).
-fn create_migration_schema_v3(tx: &Transaction) -> SqlResult<()> {
-    tx.execute_batch(
-        r#"
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY,
-            name TEXT NOT NULL,
-            applied_at INTEGER NOT NULL,
-            details TEXT
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_schema_migrations_applied_at
-            ON schema_migrations(applied_at);
-        "#,
-    )?;
-    Ok(())
-}
-
-/// v0 -> v1: ensure baseline schema is present and add the migration audit
-/// table.
-fn migrate_v0_to_v1(tx: &Transaction) -> SqlResult<()> {
-    create_baseline_schema(tx)?;
-
+/// The v1-shaped 3-column `schema_migrations` audit table.
+///
+/// * Purpose: shared VERBATIM by `migrate_v0_to_v1` (migration path) and
+///   `create_fresh_schema` (fresh path) so both store byte-identical
+///   `sqlite_master.sql` (TC-030-001).  Do NOT "simplify" this into a
+///   4-column CREATE — see the WHY comment in `create_fresh_schema`.
+/// * Side effects: creates the `schema_migrations` table (idempotent).
+fn create_schema_migrations_v1_table(tx: &Transaction) -> SqlResult<()> {
     tx.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -343,6 +359,33 @@ fn migrate_v0_to_v1(tx: &Transaction) -> SqlResult<()> {
         );
         "#,
     )?;
+    Ok(())
+}
+
+/// Add the `details` audit column (the v1 -> v2 step, without the audit
+/// row insert — `migrate_v1_to_v2` records the row; `create_fresh_schema`
+/// replays only the DDL).
+fn add_schema_migrations_details_column(tx: &Transaction) -> SqlResult<()> {
+    tx.execute("ALTER TABLE schema_migrations ADD COLUMN details TEXT", [])?;
+    Ok(())
+}
+
+/// Create the `applied_at` index (the v2 -> v3 step, without the audit row
+/// insert — shared by `migrate_v2_to_v3` and `create_fresh_schema`).
+fn create_schema_migrations_applied_at_index(tx: &Transaction) -> SqlResult<()> {
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schema_migrations_applied_at ON schema_migrations(applied_at)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// v0 -> v1: ensure baseline schema is present and add the migration audit
+/// table.
+fn migrate_v0_to_v1(tx: &Transaction) -> SqlResult<()> {
+    create_baseline_schema(tx)?;
+
+    create_schema_migrations_v1_table(tx)?;
 
     let now = now_secs();
     tx.execute(
@@ -355,7 +398,7 @@ fn migrate_v0_to_v1(tx: &Transaction) -> SqlResult<()> {
 
 /// v1 -> v2: add the `details` column to the audit table.
 fn migrate_v1_to_v2(tx: &Transaction) -> SqlResult<()> {
-    tx.execute("ALTER TABLE schema_migrations ADD COLUMN details TEXT", [])?;
+    add_schema_migrations_details_column(tx)?;
 
     let now = now_secs();
     tx.execute(
@@ -373,10 +416,7 @@ fn migrate_v1_to_v2(tx: &Transaction) -> SqlResult<()> {
 
 /// v2 -> v3: add an index on `schema_migrations.applied_at`.
 fn migrate_v2_to_v3(tx: &Transaction) -> SqlResult<()> {
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS idx_schema_migrations_applied_at ON schema_migrations(applied_at)",
-        [],
-    )?;
+    create_schema_migrations_applied_at_index(tx)?;
 
     let now = now_secs();
     tx.execute(
@@ -571,6 +611,83 @@ fn create_discovered_systems_schema(tx: &Transaction) -> SqlResult<()> {
     Ok(())
 }
 
+/// v7 -> v8 (issues #30/#32/#33, SE Run #1715): additive `discovered_systems`
+/// columns that preserve the signed galaxy-announcement fields across
+/// `SyncCatalog` round-trips and carry the 3-state liveness model.
+///
+/// * Side effects: runs [`apply_discovered_systems_v8_columns`] (the SAME
+///   helper `create_fresh_schema` uses, keeping fresh v8 and migrated
+///   v7 -> v8 databases bit-for-bit identical — TC-030-001), then inserts
+///   the version-8 audit row.
+fn migrate_v7_to_v8(tx: &Transaction) -> SqlResult<()> {
+    apply_discovered_systems_v8_columns(tx)?;
+
+    let now = now_secs();
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at, details) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            8i32,
+            "preserve signed galaxy announcement fields and liveness probe timestamp",
+            now,
+            "additive discovered_systems columns per issues #30/#32/#33 (SE Run #1715)",
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// Add the v8 `discovered_systems` columns and backfill pre-v8 rows.
+///
+/// * Purpose: the single source of the v8 column DDL, invoked by BOTH
+///   `create_fresh_schema` (fresh databases) and `migrate_v7_to_v8`
+///   (upgrading databases) so the resulting `sqlite_master.sql` is
+///   bit-for-bit identical either way (TC-030-001 outcome 3).
+/// * Inputs: an open transaction over a database whose
+///   `discovered_systems` table exists at the v7 shape (25 columns).
+/// * Side effects:
+///   1. `origin_created_at INTEGER NOT NULL DEFAULT 0` — the announcement's
+///      signed genesis commit time, preserved verbatim so
+///      `catalog_announcements()` can rebuild signature-valid
+///      announcements (issue #30).
+///   2. `origin_is_live_ceremony INTEGER NOT NULL DEFAULT 0 CHECK (IN (0,1))`
+///      — the announcement's signed live-ceremony flag (issue #30).
+///   3. `last_probed_at INTEGER` — Unix milliseconds of the most recent
+///      liveness probe; `NULL` means never probed (the 3-state `None`
+///      epistemic state, issue #33).
+///   4. Backfill `origin_created_at` from `announce_timestamp` for pre-v8
+///      rows (the best available proxy for the original commit time;
+///      stale rows are re-signed and healed at startup by
+///      `local_committed_announcements`).  Rows with
+///      `announce_timestamp = 0` keep the boundary value 0 (TC-030-002
+///      Row C).
+///   5. Backfill `last_probed_at` from `last_seen_online_at` — a pre-v8
+///      row that was ever seen online HAS been probed, so it lands in the
+///      `Some(true)` liveness state instead of the unprobed `None` state
+///      (TC-030-002 Row A).
+fn apply_discovered_systems_v8_columns(tx: &Transaction) -> SqlResult<()> {
+    tx.execute(
+        "ALTER TABLE discovered_systems ADD COLUMN origin_created_at INTEGER NOT NULL DEFAULT 0",
+        [],
+    )?;
+    tx.execute(
+        "ALTER TABLE discovered_systems ADD COLUMN origin_is_live_ceremony INTEGER NOT NULL DEFAULT 0 CHECK (origin_is_live_ceremony IN (0, 1))",
+        [],
+    )?;
+    tx.execute(
+        "ALTER TABLE discovered_systems ADD COLUMN last_probed_at INTEGER",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE discovered_systems SET origin_created_at = announce_timestamp WHERE origin_created_at = 0",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE discovered_systems SET last_probed_at = last_seen_online_at WHERE last_seen_online_at IS NOT NULL AND last_probed_at IS NULL",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Return `true` if the database has no tables yet.
 fn is_fresh_db(conn: &Connection) -> SqlResult<bool> {
     let count: i32 = conn.query_row(
@@ -697,7 +814,10 @@ const BASELINE_SCHEMA_DDL: &str = r#"
     CREATE INDEX IF NOT EXISTS idx_moons_planet ON moons(planet_id);
 "#;
 
-/// `discovered_systems` DDL (schema v7, issue #16 / AC3).
+/// `discovered_systems` DDL (base v7 shape, issue #16 / AC3; the v8
+/// additive columns land via [`apply_discovered_systems_v8_columns`] —
+/// they are intentionally NOT in this CREATE so the fresh and migration
+/// paths share one DDL source).
 ///
 /// Column semantics per SE Run #1692 Step 2 §2.3:
 /// * `system_id` — 32-char lowercase hex: `SHA-256(star_genome ||
@@ -793,6 +913,8 @@ mod tests {
         // Each migration inserted exactly one audit row.
         // RE-BASELINED (SE Run #1692 Chunk 1, issue #16): 6 -> 7 — the
         // additive v6 -> v7 `discovered_systems` migration adds a 7th row.
+        // RE-BASELINED (SE Run #1715 Chunk 1, issues #30/#32/#33): 7 -> 8 —
+        // the additive v7 -> v8 migration adds an 8th row.
         let count: i32 = conn
             .query_row(
                 "SELECT COUNT(*) FROM schema_migrations",
@@ -800,7 +922,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 7);
+        assert_eq!(count, 8);
 
         // Side effects from each step are present.
         let has_details: bool = conn
@@ -832,8 +954,9 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        // RE-BASELINED (SE Run #1692 Chunk 1): 6 -> 7 (see the count above).
-        assert_eq!(count_after, 7, "re-running migration duplicated audit rows");
+        // RE-BASELINED (SE Run #1692 Chunk 1): 6 -> 7; RE-BASELINED (SE Run
+        // #1715 Chunk 1): 7 -> 8 (see the count above).
+        assert_eq!(count_after, 8, "re-running migration duplicated audit rows");
     }
 
     // TC-83-004: A failed migration rolls back cleanly.
@@ -1579,16 +1702,23 @@ mod tests {
             > 0;
         assert!(!has_table, "precondition: discovered_systems must not exist at v6");
 
-        // 2. Migrate to latest (v7), then run migrate_db a SECOND time —
+        // 2. Migrate to v7, then run the SAME scoped slice a SECOND time —
         //    the second run must be a zero-write no-op (idempotency).
-        migrate_db(&mut conn, path.to_str().unwrap()).unwrap();
-        migrate_db(&mut conn, path.to_str().unwrap()).unwrap();
+        //    RE-BASELINED (SE Run #1715, TC-030-001): scoped to
+        //    `&MIGRATIONS[..7]` so this test stays a PURE v6 -> v7 test
+        //    (CURRENT_SCHEMA_VERSION is now 8; the v7 -> v8 leg and its
+        //    full sqlite_master parity are covered by tc_030_001/002,
+        //    and the fresh-vs-migrated comparison below upgrades to v8
+        //    first so it still compares like with like).
+        migrate_with_migrations(&mut conn, path.to_str().unwrap(), &MIGRATIONS[..7]).unwrap();
+        migrate_with_migrations(&mut conn, path.to_str().unwrap(), &MIGRATIONS[..7]).unwrap();
 
         // 3. Version + audit assertions.
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        // RE-BASELINED (SE Run #1715): the CURRENT_SCHEMA_VERSION pin is
+        // dropped (it is now 8 while this DB deliberately stops at v7).
         assert_eq!(version, 7);
         // 6 prior audit rows + exactly one new v7 row = 7 (derivation:
         // migrations v1..v6 each insert one row; v6 -> v7 inserts row 7).
@@ -1710,8 +1840,14 @@ mod tests {
             .collect();
         assert_eq!(actual_columns, expected_columns.to_vec(), "column set/order must match §2.3 DDL");
 
-        // 6. Fresh `create_fresh_schema` database yields the IDENTICAL v7
-        //    schema (same table + index DDL text) as the migrated database.
+        // 6. Fresh `create_fresh_schema` database yields the IDENTICAL schema
+        //    (same table + index DDL text) as the migrated database.
+        //    RE-BASELINED (SE Run #1715, TC-030-001): the fresh DB now
+        //    initializes directly at v8 (with the additive v8 columns),
+        //    so bring the migrated DB from v7 up to v8 with migrate_db
+        //    BEFORE comparing — comparing a v7-migrated DB against a
+        //    v8-fresh DB would compare unlike shapes.
+        migrate_db(&mut conn, path.to_str().unwrap()).unwrap();
         let fresh_tmp = TempDir::new().unwrap();
         let fresh_path = temp_db_path(&fresh_tmp, "tc_16_009_fresh.db");
         let mut fresh_conn = Connection::open(&fresh_path).unwrap();
@@ -1719,7 +1855,11 @@ mod tests {
         let fresh_version: i32 = fresh_conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(fresh_version, 7, "fresh DB must initialize directly at v7");
+        assert_eq!(fresh_version, CURRENT_SCHEMA_VERSION, "fresh DB initializes at the current version");
+        let migrated_version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(migrated_version, CURRENT_SCHEMA_VERSION, "migrated DB must reach the current version before the schema comparison");
 
         let schema_objects = |c: &Connection| -> Vec<(String, String)> {
             let mut stmt = c
@@ -1739,7 +1879,283 @@ mod tests {
         assert_eq!(
             schema_objects(&conn),
             schema_objects(&fresh_conn),
-            "migrated v7 schema must equal fresh-schema v7 schema"
+            "migrated v8 schema must equal fresh-schema v8 schema"
         );
+    }
+
+    /// Seed one minimal `discovered_systems` row on a v7-shaped schema
+    /// (TC-030-001/002 fixtures).  Raw SQL keeps the fixture independent of
+    /// the daemon-side upsert (these tests target the migration layer).
+    fn seed_v7_discovered_row(
+        conn: &Connection,
+        system_id: &str,
+        announce_ts: i64,
+        first_seen: i64,
+        last_seen_online_ms: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO discovered_systems
+             (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome,
+              spectral_class, orbital_slots, metallicity, x, y, z, arm_index, galactic_radius,
+              cert_strength, certificate_json, provider_pubkeys_json,
+              announce_timestamp, announce_signature, first_discovered_at, last_seen_online_at)
+             VALUES (?1, ?2, 'fallow', 'seed-peer', x'00', x'00', x'00',
+                     'G', 5, 0.0, 0.0, 0.0, 0.0, 0, 0.0,
+                     'weak', '{}', '[]', ?3, x'00', ?4, ?5)",
+            rusqlite::params![
+                system_id,
+                format!("Seed-{system_id}"),
+                announce_ts,
+                first_seen,
+                last_seen_online_ms
+            ],
+        )
+        .unwrap();
+    }
+
+    // =========================================================================
+    // TC-030-001 (SE Run #1715, issue #30): fresh v8 vs. migrated v7 -> v8
+    // bit-for-bit sqlite_master.sql parity, `.pre-v7` backup, and
+    // migrate_db idempotency.
+    // =========================================================================
+    #[test]
+    fn tc_030_001_fresh_v8_vs_migrated_v7_schema_parity() {
+        let tmp = TempDir::new().unwrap();
+        let fresh_path = temp_db_path(&tmp, "tc_030_001_fresh.db");
+        let upgraded_path = temp_db_path(&tmp, "tc_030_001_upgraded.db");
+
+        // 1. Fresh DB: `init_or_migrate_db` detects an empty database and
+        //    creates the v8 schema directly (create_fresh_schema +
+        //    apply_discovered_systems_v8_columns).
+        {
+            let mut conn = Connection::open(&fresh_path).unwrap();
+            init_or_migrate_db(&mut conn, fresh_path.to_str().unwrap()).unwrap();
+            let version: i32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        }
+
+        // 2. Upgraded DB: build a REAL v7 database, seed 2 rows, then run
+        //    migrate_db (v7 -> v8 only — every earlier step is skipped
+        //    because its to_version is already reached).
+        // WHY a bare Connection (not `open_at_version_0`): that helper
+        // mints a `preexisting` marker table to defeat the fresh-DB check,
+        // but `migrate_with_migrations` never consults freshness — and a
+        // fixture-only table would break the sqlite_master parity below.
+        {
+            let mut conn = Connection::open(&upgraded_path).unwrap();
+            migrate_with_migrations(
+                &mut conn,
+                upgraded_path.to_str().unwrap(),
+                &MIGRATIONS[..7],
+            )
+            .unwrap();
+            let v7: i32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(v7, 7, "precondition: upgraded DB starts at v7");
+            seed_v7_discovered_row(&conn, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1_700_000_100, 1_700_000_500, Some(1_700_000_600_000));
+            seed_v7_discovered_row(&conn, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1_700_000_200, 1_700_000_550, None);
+            migrate_db(&mut conn, upgraded_path.to_str().unwrap()).unwrap();
+        }
+
+        // Outcome 1: the `{db}.pre-v7` online backup exists, opens cleanly,
+        // and is a pre-migration v7 snapshot.
+        let backup_path = upgraded_path.with_extension("db.pre-v7");
+        assert!(backup_path.exists(), "pre-v7 backup should exist");
+        {
+            let backup_conn = Connection::open(&backup_path).unwrap();
+            let max_version: i32 = backup_conn
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(max_version, 7, "backup is a pre-migration v7 snapshot");
+            // The backup still has the v7 column shape (no origin columns).
+            let has_v8: bool = backup_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('discovered_systems') WHERE name = 'origin_created_at'",
+                    [],
+                    |row| row.get::<_, i32>(0),
+                )
+                .unwrap()
+                > 0;
+            assert!(!has_v8, "backup must predate the v8 columns");
+        }
+
+        // Outcome 2: the upgraded DB reports MAX(version) == 8 with exactly
+        // 8 audit rows.
+        {
+            let conn = Connection::open(&upgraded_path).unwrap();
+            let (max_version, count): (i32, i32) = conn
+                .query_row(
+                    "SELECT MAX(version), COUNT(*) FROM schema_migrations",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(max_version, 8);
+            assert_eq!(count, 8, "v1..v8 migrations must each carry one audit row");
+        }
+
+        // Outcome 3: bit-for-bit identical sqlite_master.sql between the
+        // fresh v8 DB and the migrated v7 -> v8 DB (TC-030-001's core
+        // parity invariant — catches any fresh-vs-migration DDL drift,
+        // including the schema_migrations ALTER-rewrite subtlety).
+        let schema_objects = |path: &PathBuf| -> Vec<(String, String, Option<String>)> {
+            let conn = Connection::open(path).unwrap();
+            // WHY the explicit statement binding: a chained temporary
+            // Statement in the tail expression would outlive `conn` in
+            // the closure's drop order (E0597).
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, name, sql FROM sqlite_master
+                     WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get(2)?))
+            })
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect()
+        };
+        let fresh_objects = schema_objects(&fresh_path);
+        let upgraded_objects = schema_objects(&upgraded_path);
+        assert!(!fresh_objects.is_empty(), "fixture sanity: objects exist");
+        assert_eq!(
+            fresh_objects, upgraded_objects,
+            "fresh v8 and migrated v7 -> v8 sqlite_master.sql must be bit-for-bit identical"
+        );
+
+        // Outcome 4: running migrate_db a second time on the upgraded DB is
+        // a no-op — the version stays 8, no audit rows duplicate, and no
+        // additional backup appears.
+        {
+            let mut conn = Connection::open(&upgraded_path).unwrap();
+            migrate_db(&mut conn, upgraded_path.to_str().unwrap()).unwrap();
+            let (version, count): (i32, i32) = conn
+                .query_row(
+                    "SELECT MAX(version), COUNT(*) FROM schema_migrations",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(version, 8, "idempotent re-run must stay at v8");
+            assert_eq!(count, 8, "idempotent re-run must not duplicate audit rows");
+            assert!(
+                !upgraded_path.with_extension("db.pre-v8").exists(),
+                "a no-op re-run must not mint a new backup"
+            );
+        }
+    }
+
+    // =========================================================================
+    // TC-030-002 (SE Run #1715, issue #30): v7 -> v8 data backfill semantics
+    // and the CHECK(origin_is_live_ceremony IN (0, 1)) boundary values.
+    // =========================================================================
+    #[test]
+    fn tc_030_002_v7_to_v8_backfill_and_constraint_bva() {
+        let tmp = TempDir::new().unwrap();
+        let path = temp_db_path(&tmp, "tc_030_002.db");
+        let mut conn = open_at_version_0(&path);
+
+        // Precondition: a REAL v7 database.
+        migrate_with_migrations(&mut conn, path.to_str().unwrap(), &MIGRATIONS[..7]).unwrap();
+
+        // Row A: previously online (last_seen_online_at set).
+        // Row B: never seen online.  Row C: boundary zero announce timestamp.
+        seed_v7_discovered_row(&conn, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1_700_000_100, 1_700_000_500, Some(1_700_000_600_000));
+        seed_v7_discovered_row(&conn, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1_700_000_200, 1_700_000_550, None);
+        seed_v7_discovered_row(&conn, "cccccccccccccccccccccccccccccccc", 0, 1_700_000_600, None);
+
+        // Input 1: run the v7 -> v8 migration.
+        migrate_db(&mut conn, path.to_str().unwrap()).unwrap();
+
+        let backfilled = |id: &str| -> (i64, i64, Option<i64>) {
+            conn.query_row(
+                "SELECT origin_created_at, origin_is_live_ceremony, last_probed_at
+                 FROM discovered_systems WHERE system_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+
+        // Outcome 1 (Row A): origin_created_at backfilled from
+        // announce_timestamp (NOT first_discovered_at), ceremony flag 0,
+        // and last_probed_at backfilled from last_seen_online_at so the
+        // row lands in the probed-online state — never unprobed `null`.
+        assert_eq!(
+            backfilled("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            (1_700_000_100, 0, Some(1_700_000_600_000))
+        );
+        // Outcome 2 (Row B): unprobed v7 remote row stays `online: null`
+        // (both liveness columns NULL) — the #33 epistemic fix.
+        assert_eq!(
+            backfilled("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            (1_700_000_200, 0, None)
+        );
+        // Outcome 3 (Row C): boundary zero timestamp is preserved as 0
+        // (the backfill's WHERE origin_created_at = 0 matches, but the
+        // value it copies is announce_timestamp = 0 itself).
+        assert_eq!(
+            backfilled("cccccccccccccccccccccccccccccccc"),
+            (0, 0, None)
+        );
+
+        // Outcome 4 — BVA on CHECK (origin_is_live_ceremony IN (0, 1)):
+        // 0 and 1 succeed; -1 and 2 fail with a CHECK constraint error,
+        // on both the INSERT and the UPDATE paths.
+        for bad in [-1i64, 2] {
+            let err = conn
+                .execute(
+                    "UPDATE discovered_systems SET origin_is_live_ceremony = ?1
+                     WHERE system_id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+                    [bad],
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("CHECK constraint failed"),
+                "UPDATE with {bad} must fail the CHECK constraint; got: {err}"
+            );
+            let err = conn
+                .execute(
+                    "INSERT INTO discovered_systems
+                     (system_id, name, status, host_peer_id, host_node_pubkey, genesis_pubkey, star_genome,
+                      spectral_class, orbital_slots, metallicity, x, y, z, arm_index, galactic_radius,
+                      cert_strength, certificate_json, provider_pubkeys_json,
+                      announce_timestamp, announce_signature, first_discovered_at,
+                      origin_created_at, origin_is_live_ceremony)
+                     VALUES ('dddddddddddddddddddddddddddddddd', 'bad', 'fallow', 'p', x'00', x'00', x'00',
+                             'G', 5, 0.0, 0.0, 0.0, 0.0, 0, 0.0,
+                             'weak', '{}', '[]', 1, x'00', 1, 1, ?1)",
+                    [bad],
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("CHECK constraint failed"),
+                "INSERT with {bad} must fail the CHECK constraint; got: {err}"
+            );
+        }
+        for good in [0i64, 1] {
+            conn.execute(
+                "UPDATE discovered_systems SET origin_is_live_ceremony = ?1
+                 WHERE system_id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
+                [good],
+            )
+            .unwrap_or_else(|e| panic!("UPDATE with {good} must pass the CHECK constraint: {e}"));
+        }
+        // Restore the exercised row to 0 so the fixture stays consistent.
+        conn.execute(
+            "UPDATE discovered_systems SET origin_is_live_ceremony = 0
+             WHERE system_id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
+            [],
+        )
+        .unwrap();
+        // Zero rows leaked by the rejected INSERTs.
+        let count: i32 = conn
+            .query_row("SELECT COUNT(*) FROM discovered_systems", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
     }
 }

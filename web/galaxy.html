@@ -1,0 +1,104 @@
+<!doctype html>
+<!-- Starbitrage — Galactic & Star System Visualizer (Deep-Space Observatory,
+     DESIGN.md). Zero bundler: ES modules + Canvas 2D only. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Starbitrage — Galactic &amp; Star System Visualizer</title>
+    <meta property="og:title" content="Starbitrage — Galactic &amp; Star System Visualizer" />
+    <meta
+      property="og:description"
+      content="Real-time 4-tier Keplerian astrometric observatory for the decentralized Starbitrage galaxy."
+    />
+    <meta property="og:type" content="website" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body class="visualizer-body">
+    <canvas id="orrery"></canvas>
+
+    <!-- Single-owner top HUD edge: home + breadcrumb + Tier-0 filters -->
+    <header id="hud-header">
+      <a
+        id="btn-home"
+        href="/"
+        aria-label="Observatory Home"
+        title="Observatory Home"
+      >⌂</a>
+
+      <nav id="breadcrumb" aria-label="Observation path"></nav>
+
+      <button
+        id="btn-filter-toggle"
+        type="button"
+        aria-label="Toggle star system filters"
+        aria-expanded="false"
+        aria-controls="filter-drawer"
+      >⌕ FILTER</button>
+
+      <div id="filter-drawer" role="search">
+        <input
+          id="star-search"
+          type="search"
+          placeholder="SEARCH STAR SYSTEM"
+          aria-label="Search star system"
+          autocomplete="off"
+        />
+        <select id="spectral-filter" aria-label="Spectral class filter">
+          <option value="">ALL CLASSES</option>
+          <option value="O">O</option><option value="B">B</option>
+          <option value="A">A</option><option value="F">F</option>
+          <option value="G">G</option><option value="K">K</option>
+          <option value="M">M</option><option value="WD">WD</option>
+          <option value="NS">NS</option><option value="BH">BH</option>
+          <option value="RG">RG</option><option value="SG">SG</option>
+          <option value="BD">BD</option>
+        </select>
+      </div>
+    </header>
+
+    <!-- Wrapped offline telemetry anomaly banner (strictly below #hud-header) -->
+    <div id="anomaly-banner" class="glass-card" role="status" aria-live="polite" hidden>
+      TEMPORAL TELEMETRY OFFLINE — ORBITAL EPHEMERIS EXTRAPOLATED FROM GENOME
+    </div>
+
+    <!-- Astrometric hover / long-press tooltip -->
+    <div id="tooltip" class="glass-card" role="tooltip" hidden></div>
+
+    <!-- Tier-3 leaf survey panel (right card on >720px, 45dvh bottom sheet on <=720px) -->
+    <aside id="survey" class="glass-card" aria-label="Astrometric and elemental survey" hidden></aside>
+
+    <!-- Single-owner bottom HUD edge: collapsible event log + camera/tier controls -->
+    <div id="hud-bottom">
+      <section id="event-log" class="glass-card collapsed" aria-label="Observatory event log">
+        <button
+          id="event-log-toggle"
+          type="button"
+          aria-expanded="false"
+          aria-controls="event-log-lines"
+          aria-label="Toggle event log"
+        >
+          <span class="dot" id="link-dot"></span>
+          <span id="event-log-compact-label">LIVE · LOG</span>
+          <span id="event-log-title">EVENT LOG</span>
+          <span id="link-label">CONNECTED</span>
+          <span id="event-log-chevron" aria-hidden="true">▴</span>
+        </button>
+        <ol id="event-log-lines"></ol>
+      </section>
+
+      <div id="hud-controls" role="toolbar" aria-label="Camera and navigation controls">
+        <button id="btn-back" type="button" title="Back (Esc)" aria-label="Back one tier" hidden>◀ BACK</button>
+        <button id="btn-live" type="button" hidden>LIVE SYNC</button>
+        <button id="btn-tilt" type="button" title="Toggle 3D or 2D plane" aria-label="Toggle 3D or 2D galactic plane">3D</button>
+        <button id="btn-zoom-out" type="button" title="Zoom out (-)" aria-label="Zoom out">−</button>
+        <button id="btn-zoom-in" type="button" title="Zoom in (+)" aria-label="Zoom in">+</button>
+        <button id="btn-reset" type="button" title="Reset view (0)" aria-label="Reset camera view">⟲</button>
+      </div>
+    </div>
+
+    <script type="module" src="/math.js"></script>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

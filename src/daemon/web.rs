@@ -103,6 +103,17 @@ pub struct WebState {
     pub probe_tx: mpsc::UnboundedSender<ClockProbeCmd>,
     /// `web/*` CORS allowlist (from `Config.web.cors_origins`).
     pub cors_origins: Vec<String>,
+    /// #32 (SE Run #1715): the local daemon's libp2p `PeerId`.  Rows whose
+    /// `host_peer_id` equals this value are hosted by THIS daemon and
+    /// therefore resolve `online: Some(true)` regardless of probe state —
+    /// defense-in-depth so the local node's own systems are never rendered
+    /// as offline or unprobed anomalies even before the startup liveness
+    /// stamp lands (TC-032-002).
+    ///
+    /// STRICTLY server-side: this field is NEVER serialized into any
+    /// `/api/v1/*` or WS JSON payload (zero-plumbing rule, TC-016-034) —
+    /// it is only COMPARED against stored `host_peer_id` values.
+    pub local_peer_id: String,
     /// Watched-system bookkeeping (WS subscription coalescing,
     /// TC-016-028): system_id -> (refcount, generation).
     ///
@@ -225,6 +236,8 @@ macro_rules! web_asset {
 }
 
 const INDEX_HTML: &[u8] = web_asset!("index.html");
+const GALAXY_HTML: &[u8] = web_asset!("galaxy.html");
+const LANDING_JS: &[u8] = web_asset!("landing.js");
 const STYLES_CSS: &[u8] = web_asset!("styles.css");
 const APP_JS: &[u8] = web_asset!("app.js");
 const MATH_JS: &[u8] = web_asset!("math.js");
@@ -235,6 +248,12 @@ const FAVICON_SVG: &[u8] = web_asset!("favicon.svg");
 fn asset_response(name: &str) -> Response {
     let (bytes, content_type, no_cache): (&[u8], &str, bool) = match name {
         "index.html" => (INDEX_HTML, "text/html; charset=utf-8", true),
+        // #29 (SE Run #1715): the dedicated 4-tier visualizer route + the
+        // shared landing-page controller.  HTML routes are no-cache so a
+        // cached shell can never pin an outdated asset set across releases
+        // (TC-029-004).
+        "galaxy.html" => (GALAXY_HTML, "text/html; charset=utf-8", true),
+        "landing.js" => (LANDING_JS, "application/javascript; charset=utf-8", false),
         "styles.css" => (STYLES_CSS, "text/css; charset=utf-8", false),
         "app.js" => (APP_JS, "application/javascript; charset=utf-8", false),
         "math.js" => (MATH_JS, "application/javascript; charset=utf-8", false),
@@ -342,10 +361,37 @@ struct GalaxyRow {
     /// overall, label.
     scores: GalaxyRowScores,
     cert_strength: String,
-    online: bool,
+    /// #33 (SE Run #1715): 3-state liveness — `true` (probed/known online),
+    /// `false` (probed offline), `null` (never probed).  Serialized as an
+    /// explicit JSON `null` (NEVER skipped): the frontend distinguishes
+    /// "unprobed" from "offline anomaly" strictly (TC-032-003).
+    online: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen_online_at: Option<i64>,
     created_at: i64,
+}
+
+/// Resolve a stored row's 3-state liveness for API projection (#32/#33).
+///
+/// * Inputs: `is_local` — the row is hosted by THIS daemon
+///   (`host_peer_id == state.local_peer_id`); `last_seen_online_at` /
+///   `last_probed_at` — the stored liveness columns.
+/// * Returns: `Some(true)` when locally hosted or last seen online;
+///   `Some(false)` when probed but never seen online; `None` when never
+///   probed (the strict epistemic "unknown" state).
+/// * Side effects: none (pure).
+fn resolve_online_state(
+    is_local: bool,
+    last_seen_online_at: Option<i64>,
+    last_probed_at: Option<i64>,
+) -> Option<bool> {
+    if is_local || last_seen_online_at.is_some() {
+        Some(true)
+    } else if last_probed_at.is_some() {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Position sub-object (Step 2 §5.2 verbatim — arm_index included).
@@ -420,6 +466,15 @@ async fn api_galaxy(State(state): State<Arc<WebState>>) -> Json<GalaxyResponse> 
                 .ok()
                 .flatten();
             let last_seen = stored.as_ref().and_then(|r| r.last_seen_online_at);
+            let last_probed = stored.as_ref().and_then(|r| r.last_probed_at);
+            // #32: rows hosted by THIS daemon are online by definition
+            // (defense-in-depth — the startup stamp usually already
+            // proves it; this covers the pre-stamp race, TC-032-002).
+            let is_local = stored
+                .as_ref()
+                .map(|r| r.host_peer_id == state.local_peer_id)
+                .unwrap_or(false);
+            let online = resolve_online_state(is_local, last_seen, last_probed);
             let cert_strength = stored
                 .as_ref()
                 .map(|r| r.cert_strength.clone())
@@ -444,8 +499,11 @@ async fn api_galaxy(State(state): State<Arc<WebState>>) -> Json<GalaxyResponse> 
                     label: scores.label,
                 },
                 cert_strength,
-                online: last_seen.is_some(),
+                online,
                 last_seen_online_at: last_seen,
+                // #30: catalog_announcements now restores the SIGNED
+                // origin commit time verbatim (no more discovery-time
+                // proxy).
                 created_at: ann.created_at,
             });
         }
@@ -503,6 +561,14 @@ async fn api_system(
     };
     let scores = crate::scoring::score_system(&system);
     let names = crate::naming::generate_derivative_names(&record.name, &system, None, None);
+    // #32 (SE Run #1715): a system hosted by THIS daemon is online by
+    // definition — the `local_peer_id` defense-in-depth rule resolves it
+    // `Some(true)` even before the startup liveness stamp lands (and
+    // `probed: true` for the same reason, TC-032-002).
+    let is_local = record.host_peer_id == state.local_peer_id;
+    let online =
+        resolve_online_state(is_local, record.last_seen_online_at, record.last_probed_at);
+    let probed = record.last_probed_at.is_some() || is_local;
     // Blocker #3 fix (AC5 / TC-016-026): genesis_lineage carries the
     // cert strength, commit time, and the resolved provider star systems
     // (provider_pubkeys -> known host coordinates) so the browser can
@@ -532,7 +598,10 @@ async fn api_system(
         .collect::<Vec<_>>();
         serde_json::json!({
             "cert_strength": record.cert_strength,
-            "created_at": record.first_discovered_at,
+            // #30 (SE Run #1715): the authoritative SIGNED commit time —
+            // `origin_created_at` (preserved verbatim by the v8 schema),
+            // never the local discovery-time proxy.
+            "created_at": record.origin_created_at,
             "provider_systems": provider_systems,
         })
     };
@@ -551,9 +620,15 @@ async fn api_system(
         },
         "genesis_lineage": genesis_lineage,
         "derivative_names": names_json(&names),
+        // #32/#33 (SE Run #1715): the 3-state liveness projection —
+        // `online` is `true` / `false` / `null` (null = never probed,
+        // NEVER conflated with offline), `probed` distinguishes a local
+        // system (probed by definition) from an unprobed remote.
         "liveness": {
-            "online": record.last_seen_online_at.is_some(),
+            "online": online,
+            "probed": probed,
             "last_seen_online_at": record.last_seen_online_at,
+            "last_probed_at": record.last_probed_at,
         },
     });
     Json(payload).into_response()
@@ -860,6 +935,17 @@ async fn index_handler() -> Response {
     asset_response("index.html")
 }
 
+/// #29 (SE Run #1715): the dedicated visualizer route (`/galaxy` and its
+/// `/galaxy.html` alias serve the same embedded shell).
+async fn galaxy_handler() -> Response {
+    asset_response("galaxy.html")
+}
+
+/// #29 (SE Run #1715): the landing-page controller asset.
+async fn landing_js_handler() -> Response {
+    asset_response("landing.js")
+}
+
 async fn styles_handler() -> Response {
     asset_response("styles.css")
 }
@@ -903,6 +989,10 @@ pub fn build_router(state: Arc<WebState>) -> axum::Router {
     let cors = state.cors_origins.clone();
 
     let mut root = get(index_handler);
+    let mut index_alias = get(index_handler);
+    let mut galaxy_page = get(galaxy_handler);
+    let mut galaxy_alias = get(galaxy_handler);
+    let mut landing_js = get(landing_js_handler);
     let mut styles = get(styles_handler);
     let mut app_js = get(app_js_handler);
     let mut math_js = get(math_js_handler);
@@ -914,6 +1004,10 @@ pub fn build_router(state: Arc<WebState>) -> axum::Router {
     let mut clock = get(api_system_clock);
     if allow_preflight {
         root = root.options(options_handler);
+        index_alias = index_alias.options(options_handler);
+        galaxy_page = galaxy_page.options(options_handler);
+        galaxy_alias = galaxy_alias.options(options_handler);
+        landing_js = landing_js.options(options_handler);
         styles = styles.options(options_handler);
         app_js = app_js.options(options_handler);
         math_js = math_js.options(options_handler);
@@ -928,6 +1022,13 @@ pub fn build_router(state: Arc<WebState>) -> axum::Router {
     let state_for_middleware = Arc::clone(&state);
     axum::Router::new()
         .route("/", root)
+        // #29 (SE Run #1715): explicit aliases so both `sbd --web`
+        // deployments and static-file servers work seamlessly; every new
+        // route stays GET-only (mutations hit the 405 guard, TC-029-004).
+        .route("/index.html", index_alias)
+        .route("/galaxy", galaxy_page)
+        .route("/galaxy.html", galaxy_alias)
+        .route("/landing.js", landing_js)
         .route("/styles.css", styles)
         .route("/app.js", app_js)
         .route("/math.js", math_js)
@@ -1205,10 +1306,14 @@ impl WebHandle {
 }
 
 /// Build the shared [`WebState`] without spawning anything (tests).
+///
+/// * Inputs: `local_peer_id` — the local daemon's `PeerId` string (#32
+///   defense-in-depth; never serialized — see the field docs).
 pub fn build_state(
     db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     galaxy_events: GalaxyEventBus,
     cors_origins: Vec<String>,
+    local_peer_id: String,
 ) -> (Arc<WebState>, mpsc::UnboundedReceiver<ClockProbeCmd>) {
     let (probe_tx, probe_rx) = mpsc::unbounded_channel();
     (
@@ -1217,6 +1322,7 @@ pub fn build_state(
             galaxy_events,
             probe_tx,
             cors_origins,
+            local_peer_id,
             watched: std::sync::Mutex::new(HashMap::new()),
             probe_locks: std::sync::Mutex::new(HashMap::new()),
             probe_cache: std::sync::Mutex::new(HashMap::new()),
@@ -1234,8 +1340,10 @@ pub async fn spawn_server(
     web: &WebConfig,
     db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     galaxy_events: GalaxyEventBus,
+    local_peer_id: String,
 ) -> Result<WebHandle> {
-    let (state, probe_rx) = build_state(db, galaxy_events, web.cors_origins.clone());
+    let (state, probe_rx) =
+        build_state(db, galaxy_events, web.cors_origins.clone(), local_peer_id);
     let router = build_router(Arc::clone(&state));
 
     let listener = tokio::net::TcpListener::bind(&web.listen_addr)
@@ -1327,9 +1435,13 @@ mod tests {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Test state: in-memory v7 DB, a galaxy event bus, and optional CORS.
+    /// Test state: in-memory v8 DB, a galaxy event bus, and optional CORS.
+    ///
+    /// The server's `local_peer_id` is a neutral placeholder — every system
+    /// seeded by `seed_system` is hosted by a DIFFERENT throwaway identity,
+    /// so the rows are remote (the unprobed `online: null` projection).
     async fn spawn_test_server(cors_origins: Vec<String>) -> (WebHandle, SocketAddr) {
-        let conn = crate::storage::init_db(":memory:").expect("v7 db");
+        let conn = crate::storage::init_db(":memory:").expect("v8 db");
         let db = Arc::new(std::sync::Mutex::new(conn));
         let bus = galaxy::galaxy_event_bus();
         let web = WebConfig {
@@ -1337,7 +1449,9 @@ mod tests {
             listen_addr: "127.0.0.1:0".to_string(),
             cors_origins,
         };
-        let handle = spawn_server(&web, db, bus).await.expect("bind");
+        let handle = spawn_server(&web, db, bus, "local-test-peer".to_string())
+            .await
+            .expect("bind");
         let addr = handle.local_addr;
         (handle, addr)
     }
@@ -1404,8 +1518,15 @@ mod tests {
         let _ = &mut handle;
 
         // Exact MIME types + Cache-Control (TC-V0100-E2E-01 contract).
+        // RE-BASELINED (SE #1715, #29): the new embedded routes —
+        // /index.html, /galaxy, /galaxy.html, /landing.js — join the
+        // served surface (TC-029-003 covers the byte-identity contracts).
         let checks = [
             ("/", "text/html; charset=utf-8"),
+            ("/index.html", "text/html; charset=utf-8"),
+            ("/galaxy", "text/html; charset=utf-8"),
+            ("/galaxy.html", "text/html; charset=utf-8"),
+            ("/landing.js", "application/javascript; charset=utf-8"),
             ("/styles.css", "text/css; charset=utf-8"),
             ("/app.js", "application/javascript; charset=utf-8"),
             ("/math.js", "application/javascript; charset=utf-8"),
@@ -1421,11 +1542,26 @@ mod tests {
             );
             assert!(!body.is_empty(), "{path} must have a body");
         }
-        // Cache-Control: no-cache on / (TC-016-025).
-        let (_, headers, _) = http_request(addr, "GET", "/", &[]).await;
-        assert_eq!(header(&headers, "cache-control"), Some("no-cache"));
+        // Cache-Control: no-cache on every HTML route (TC-016-025 +
+        // TC-029-004: a cached shell must never pin stale assets).
+        for path in ["/", "/index.html", "/galaxy", "/galaxy.html"] {
+            let (_, headers, _) = http_request(addr, "GET", path, &[]).await;
+            assert_eq!(
+                header(&headers, "cache-control"),
+                Some("no-cache"),
+                "{path} must carry Cache-Control: no-cache"
+            );
+        }
         // Assets via the /assets/{file} path.
-        for file in ["styles.css", "app.js", "math.js", "favicon.svg", "index.html"] {
+        for file in [
+            "styles.css",
+            "app.js",
+            "math.js",
+            "favicon.svg",
+            "index.html",
+            "galaxy.html",
+            "landing.js",
+        ] {
             let path = format!("/assets/{file}");
             let (status, _, body) = http_request(addr, "GET", &path, &[]).await;
             assert_eq!(status, 200, "{path} must serve");
@@ -1544,6 +1680,14 @@ mod tests {
                 "galaxy scores must carry {key} (object form): {row}"
             );
         }
+        // RE-BASELINED (SE #1715, #33, TC-032-003): the seeded system is a
+        // REMOTE never-probed host — the 3-state model serializes an
+        // EXPLICIT `"online": null` (the key is present, the value is
+        // null — never skipped, never `false`).
+        assert!(
+            row.get("online").is_some_and(|v| v.is_null()),
+            "unprobed remote galaxy row must serialize online == null: {row}"
+        );
         // ---- System detail: strict schema + zero plumbing leakage. ----
         let (_, _, body) = http_request(addr, "GET", &detail, &[]).await;
         let system: serde_json::Value = serde_json::from_slice(&body).expect("system json");
@@ -1599,9 +1743,22 @@ mod tests {
         let mut banned_hits = Vec::new();
         scan_banned(&galaxy, &mut banned_hits);
         assert!(banned_hits.is_empty(), "galaxy rows must be plumbing-free");
-        // System detail carries planets + m0/omega + liveness (TC-016-026 step 3).
+        // System detail carries planets + m0/omega + liveness
+        // (TC-016-026 step 3).  RE-BASELINED (SE #1715, #32/#33): the
+        // unprobed remote seed reports the full 3-state liveness shape —
+        // online null, probed false, both timestamps null (TC-032-003).
         assert!(system["planets"].is_array());
-        assert!(system["liveness"]["online"].is_boolean());
+        assert!(
+            system["liveness"]["online"].is_null(),
+            "unprobed remote system must report liveness.online == null: {}",
+            system["liveness"]
+        );
+        assert_eq!(
+            system["liveness"]["probed"], false,
+            "an unprobed remote system is not probed"
+        );
+        assert!(system["liveness"]["last_seen_online_at"].is_null());
+        assert!(system["liveness"]["last_probed_at"].is_null());
         assert!(system["scores"]["overall"].is_u64() || system["scores"]["overall"].is_null());
 
         // ---- CORS: empty allowlist → NO ACAO header (config (a)). ----
@@ -1897,10 +2054,10 @@ mod tests {
         // execute_clock_probe; at the web layer, the command channel round
         // trip is the contract under test: a cmd sent with a reply channel
         // MUST produce exactly one answer.
-        let conn = crate::storage::init_db(":memory:").expect("v7 db");
+        let conn = crate::storage::init_db(":memory:").expect("v8 db");
         let db = Arc::new(std::sync::Mutex::new(conn));
         let bus = galaxy::galaxy_event_bus();
-        let (state, mut probe_rx) = build_state(db, bus, vec![]);
+        let (state, mut probe_rx) = build_state(db, bus, vec![], "local-test-peer".to_string());
         // Placeholder: drive a command manually through the state's probe_tx.
         let (tx, rx) = oneshot::channel::<ClockProbeAnswer>();
         state
@@ -1937,10 +2094,10 @@ mod tests {
     // -------------------------------------------------------------------------
     #[test]
     fn tc_16_028_fix_cross_system_watch_generation_isolation() {
-        let conn = crate::storage::init_db(":memory:").expect("v7 db");
+        let conn = crate::storage::init_db(":memory:").expect("v8 db");
         let db = Arc::new(std::sync::Mutex::new(conn));
         let bus = galaxy::galaxy_event_bus();
-        let (state, _probe_rx) = build_state(db, bus, vec![]);
+        let (state, _probe_rx) = build_state(db, bus, vec![], "local-test-peer".to_string());
 
         let system_a = "a".repeat(32);
         let system_b = "b".repeat(32);
@@ -1970,5 +2127,608 @@ mod tests {
             state.watch_generation_of(&system_a) == gen_a,
             "A's generation is still untouched"
         );
+    }
+
+    // =========================================================================
+    // #29 / #32 / #33 (SE Run #1715, Chunk 1) — TC-029-003/004 and
+    // TC-032-002/003/004/005.
+    // =========================================================================
+
+    /// Bind a router built from an EXPLICIT state on an OS-assigned port
+    /// (tests that need a specific `local_peer_id` or a retained
+    /// `probe_rx`, which `spawn_server` does not expose).
+    async fn serve_state(state: Arc<WebState>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let router = build_router(state);
+        tokio::spawn(async move {
+            // WHY a spawned serve (not spawn_server): the caller already
+            // built the state; the task dies with the test runtime.
+            let _ = axum::serve(listener, router).await;
+        });
+        addr
+    }
+
+    /// TC-029-003: the embedded static routes serve from an EMPTY working
+    /// directory with byte-identical aliases and distinct landing vs
+    /// visualizer HTML payloads.
+    #[tokio::test]
+    async fn tc_029_003_embedded_static_route_scaffold_serves_from_empty_cwd() {
+        let empty = tempfile::TempDir::new().expect("empty dir");
+        std::env::set_current_dir(empty.path()).ok();
+
+        let (mut handle, addr) = spawn_test_server(vec![]).await;
+        let _ = &mut handle;
+
+        // `/` and `/index.html` serve the Deep-Space Observatory landing page.
+        let (status, _, body_root) = http_request(addr, "GET", "/", &[]).await;
+        assert_eq!(status, 200);
+        let (status, _, body_index) = http_request(addr, "GET", "/index.html", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(body_root, body_index, "/ and /index.html must be byte-identical");
+        let root_text = String::from_utf8_lossy(&body_root);
+        assert!(
+            root_text.contains("class=\"landing-body\"") && root_text.contains("/landing.js"),
+            "/ and /index.html must serve the landing-page shell"
+        );
+        assert!(
+            !root_text.contains("<canvas id=\"orrery\">"),
+            "/ landing page must not embed the #orrery visualizer canvas"
+        );
+
+        // `/galaxy` and `/galaxy.html` serve the 4-tier visualizer shell.
+        let (status, _, body_galaxy) = http_request(addr, "GET", "/galaxy", &[]).await;
+        assert_eq!(status, 200);
+        let (status, _, body_galaxy_html) = http_request(addr, "GET", "/galaxy.html", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body_galaxy, body_galaxy_html,
+            "/galaxy and /galaxy.html must be byte-identical"
+        );
+        let text = String::from_utf8_lossy(&body_galaxy);
+        assert!(
+            text.contains("<canvas id=\"orrery\">")
+                && text.contains("/math.js")
+                && text.contains("/app.js"),
+            "/galaxy and /galaxy.html must serve the 4-tier visualizer shell"
+        );
+
+        // /landing.js serves a non-empty JavaScript body.
+        let (status, headers, body_landing) = http_request(addr, "GET", "/landing.js", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            header(&headers, "content-type"),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert!(!body_landing.is_empty());
+
+        // Every asset is reachable under /assets/{file} too.
+        for file in ["galaxy.html", "landing.js"] {
+            let path = format!("/assets/{file}");
+            let (status, _, body) = http_request(addr, "GET", &path, &[]).await;
+            assert_eq!(status, 200, "{path} must serve");
+            assert!(!body.is_empty(), "{path} must have a body");
+        }
+        handle.shutdown();
+    }
+
+    /// TC-029-004: `Cache-Control: no-cache` on all four HTML routes,
+    /// traversal/unknown-path 404s, and `405 Method Not Allowed` on every
+    /// mutation method — across BOTH CORS configurations.
+    #[tokio::test]
+    async fn tc_029_004_cache_control_traversal_and_method_guards() {
+        for cors in [
+            vec![],
+            vec!["https://example.test".to_string()],
+        ] {
+            let (mut handle, addr) = spawn_test_server(cors).await;
+
+            // 1. Cache-Control: no-cache on all 4 HTML routes.
+            for path in ["/", "/index.html", "/galaxy", "/galaxy.html"] {
+                let (_, headers, _) = http_request(addr, "GET", path, &[]).await;
+                assert_eq!(
+                    header(&headers, "cache-control"),
+                    Some("no-cache"),
+                    "{path} must carry Cache-Control: no-cache"
+                );
+            }
+
+            // 2. Adversarial traversal + unknown paths: 404, zero leakage.
+            for path in [
+                "/../Cargo.toml",
+                "/assets/..%2F..%2FCargo.toml",
+                "/assets/nonexistent.js",
+                "/galaxy/extra",
+            ] {
+                let (status, _, body) = http_request(addr, "GET", path, &[]).await;
+                assert_eq!(status, 404, "{path} must 404");
+                assert!(body.len() < 256, "{path} must not leak file contents");
+            }
+
+            // 3. Non-GET mutations: 405 on every defined path.
+            for path in [
+                "/",
+                "/index.html",
+                "/galaxy",
+                "/galaxy.html",
+                "/landing.js",
+                "/api/v1/meta",
+                "/api/v1/galaxy",
+            ] {
+                for method in ["POST", "PUT", "DELETE", "PATCH"] {
+                    let (status, _, _) = http_request(addr, method, path, &[]).await;
+                    assert_eq!(status, 405, "{method} {path} must be 405");
+                }
+            }
+
+            // 4. OPTIONS preflight: 204 when CORS is configured, 405 when
+            //    the allowlist is empty (the preflight routes are only
+            //    registered in the CORS case).
+            let (status, _, _) = http_request(addr, "OPTIONS", "/galaxy", &[]).await;
+            if handle_preflight_probe(&handle) {
+                assert_eq!(status, 204, "configured CORS must answer preflights");
+            } else {
+                assert_eq!(status, 405, "empty allowlist must not register preflights");
+            }
+            handle.shutdown();
+        }
+    }
+
+    /// Probe the handle's state for a non-empty CORS allowlist (helper for
+    /// the OPTIONS matrix in tc_029_004).
+    fn handle_preflight_probe(handle: &WebHandle) -> bool {
+        !handle.state().cors_origins.is_empty()
+    }
+
+    /// TC-032-002: `WebState.local_peer_id` defense-in-depth — a locally
+    /// hosted system forced to NULL/NULL liveness (the pre-stamp race)
+    /// still resolves `online: true` / `probed: true`, `local_peer_id` /
+    /// `host_peer_id` NEVER leak into any JSON payload, and a stamped local
+    /// row projects `online: true` with a numeric `last_seen_online_at`
+    /// (TC-032-001 outcomes 2-3, API side).
+    #[tokio::test]
+    async fn tc_032_002_local_peer_id_defense_in_depth_zero_plumbing() {
+        let conn = crate::storage::init_db(":memory:").expect("v8 db");
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        let bus = galaxy::galaxy_event_bus();
+        let identity = NodeIdentity::generate().expect("identity");
+        let local_peer_id = identity.peer_id.to_string();
+        let (state, _probe_rx) =
+            build_state(Arc::clone(&db), bus, vec![], local_peer_id.clone());
+
+        // Seed one system hosted by THIS identity, then force BOTH liveness
+        // stamps to NULL (simulating the pre-stamp race, TC-032-002).
+        let system_id = seed_system(&db, &identity);
+        {
+            let conn = db.lock().expect("db lock");
+            conn.execute(
+                "UPDATE discovered_systems SET last_seen_online_at = NULL, last_probed_at = NULL
+                 WHERE system_id = ?1",
+                [&system_id],
+            )
+            .expect("force liveness NULLs");
+        }
+
+        let addr = serve_state(state).await;
+        let detail_path = format!("/api/v1/systems/{system_id}");
+
+        // All three payloads must pass the banned-plumbing scan.
+        let (_, _, meta_body) = http_request(addr, "GET", "/api/v1/meta", &[]).await;
+        let (_, _, galaxy_body) = http_request(addr, "GET", "/api/v1/galaxy", &[]).await;
+        let (_, _, detail_body) = http_request(addr, "GET", &detail_path, &[]).await;
+        for (label, body) in [
+            ("meta", meta_body.clone()),
+            ("galaxy", galaxy_body.clone()),
+            ("detail", detail_body.clone()),
+        ] {
+            let value: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or_else(|e| panic!("{label} json: {e}"));
+            let mut hits = Vec::new();
+            scan_banned(&value, &mut hits);
+            assert!(
+                hits.is_empty(),
+                "{label} payload must carry zero plumbing terms; hit: {hits:?}"
+            );
+            // The defense-in-depth field itself must NEVER be serialized.
+            let text = String::from_utf8_lossy(&body).to_lowercase();
+            assert!(
+                !text.contains("local_peer_id") && !text.contains("host_peer_id"),
+                "{label} payload must never serialize peer-id plumbing"
+            );
+        }
+
+        // Outcome 1: both list + detail resolve the local system online via
+        // the `host_peer_id == state.local_peer_id` rule.
+        let galaxy: serde_json::Value =
+            serde_json::from_slice(&galaxy_body).expect("galaxy json");
+        let row = &galaxy["systems"][0];
+        assert_eq!(
+            row["online"], true,
+            "a locally hosted row resolves online == true even unstamped"
+        );
+        let detail: serde_json::Value =
+            serde_json::from_slice(&detail_body).expect("detail json");
+        assert_eq!(detail["liveness"]["online"], true);
+        assert_eq!(
+            detail["liveness"]["probed"], true,
+            "a locally hosted system is probed by definition"
+        );
+
+        // TC-032-001 outcome 3 (API side): genesis_lineage.created_at reads
+        // the preserved origin commit time, not the discovery-time proxy.
+        assert_eq!(
+            detail["genesis_lineage"]["created_at"], 1_798_300_000,
+            "genesis_lineage.created_at must equal the signed origin_created_at"
+        );
+
+        // TC-032-001 outcome 2 (API side): once the startup stamp lands
+        // (touch_discovered_liveness online), the local row projects a
+        // numeric last_seen_online_at alongside online == true.
+        {
+            let conn = db.lock().expect("db lock");
+            crate::daemon::galaxy::touch_discovered_liveness(
+                &conn,
+                &system_id,
+                true,
+                1_750_000_123_456,
+            )
+            .expect("stamp");
+        }
+        let (_, _, galaxy_body) = http_request(addr, "GET", "/api/v1/galaxy", &[]).await;
+        let galaxy: serde_json::Value =
+            serde_json::from_slice(&galaxy_body).expect("galaxy json");
+        let row = &galaxy["systems"][0];
+        assert_eq!(row["online"], true, "JSON boolean true, never false or null");
+        assert_eq!(
+            row["last_seen_online_at"], 1_750_000_123_456i64,
+            "a stamped local row carries a numeric last_seen_online_at"
+        );
+    }
+
+    /// TC-032-003: newly ingested REMOTE systems report `online: null` with
+    /// `probed: false` until probed — across both ingest paths (live
+    /// `AnnounceSystem` gossip and `SyncCatalog` pages converge on the same
+    /// no-probe storage behavior; the path distinction is exercised by
+    /// TC-030-007 in the daemon tests).
+    #[tokio::test]
+    async fn tc_032_003_remote_systems_report_online_null_until_probed() {
+        let (mut handle, addr) = spawn_test_server(vec![]).await;
+        let db = Arc::clone(&handle.state().db);
+        let _ = &mut handle;
+
+        // Two remote systems, hosted by two distinct throwaway identities
+        // (both distinct from the server's local-test-peer id).
+        let system_r1 = seed_system(&db, &NodeIdentity::generate().expect("r1"));
+        let system_r2 = seed_system(&db, &NodeIdentity::generate().expect("r2"));
+
+        // Outcome 1: storage-level NULLs for both rows.
+        {
+            let conn = db.lock().expect("db lock");
+            for id in [&system_r1, &system_r2] {
+                let (seen, probed): (Option<i64>, Option<i64>) = conn
+                    .query_row(
+                        "SELECT last_seen_online_at, last_probed_at FROM discovered_systems
+                         WHERE system_id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("liveness query");
+                assert!(seen.is_none(), "unprobed remote row must have NULL last_seen");
+                assert!(probed.is_none(), "unprobed remote row must have NULL last_probed");
+            }
+        }
+
+        // Outcome 2: the galaxy row serializes an EXPLICIT "online": null
+        // (key present, value null — never skipped, never false).
+        let (_, _, body) = http_request(addr, "GET", "/api/v1/galaxy", &[]).await;
+        let galaxy: serde_json::Value = serde_json::from_slice(&body).expect("galaxy json");
+        for row in galaxy["systems"].as_array().expect("systems array") {
+            assert!(
+                row.get("online").is_some_and(|v| v.is_null()),
+                "unprobed remote rows must serialize online == null: {row}"
+            );
+        }
+
+        // Outcome 3: the detail endpoint carries the full 3-state shape.
+        for id in [&system_r1, &system_r2] {
+            let path = format!("/api/v1/systems/{id}");
+            let (_, _, body) = http_request(addr, "GET", &path, &[]).await;
+            let detail: serde_json::Value =
+                serde_json::from_slice(&body).expect("detail json");
+            assert_eq!(
+                detail["liveness"]["online"], serde_json::Value::Null,
+                "liveness.online must be an explicit JSON null"
+            );
+            assert_eq!(detail["liveness"]["probed"], false);
+            assert!(detail["liveness"]["last_seen_online_at"].is_null());
+            assert!(detail["liveness"]["last_probed_at"].is_null());
+        }
+        handle.shutdown();
+    }
+
+    /// TC-032-004: ZERO background remote liveness sweeps while idle —
+    /// polling `/api/v1/galaxy` and holding an unwatched WebSocket open
+    /// dispatches NO `ClockProbeCmd` and stamps no `last_probed_at`.
+    /// (Structural side: the only probe dispatchers are `probe_coalesced`
+    /// and the per-system refcounted `spawn_watched_probe_task` — verified
+    /// by the exact-count assertion below plus the all-NULL storage check.)
+    #[tokio::test]
+    async fn tc_032_004_zero_background_remote_liveness_sweeps_while_idle() {
+        use futures::{SinkExt as _, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let conn = crate::storage::init_db(":memory:").expect("v8 db");
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        let bus = galaxy::galaxy_event_bus();
+        // The retained probe receiver is the instrument: ANY background
+        // sweep would surface as a message on it.
+        let (state, mut probe_rx) =
+            build_state(Arc::clone(&db), bus, vec![], "local-test-peer".to_string());
+
+        // 5 unprobed remote systems.
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            ids.push(seed_system(&db, &NodeIdentity::generate().expect("remote")));
+        }
+
+        let addr = serve_state(state).await;
+
+        // 1. Poll /api/v1/galaxy at t = 0 s, 1 s, and 3 s.
+        // WHY a nested async fn (not a closure returning an async block):
+        // closures capturing their parameters into `async move` futures hit
+        // higher-ranked-lifetime errors (E0373 / "lifetime may not live long
+        // enough"); a nested fn gets a clean signature.
+        async fn poll_galaxy(addr: SocketAddr, delay_s: u64) {
+            if delay_s > 0 {
+                tokio::time::sleep(Duration::from_secs(delay_s)).await;
+            }
+            let (_, _, body) = http_request(addr, "GET", "/api/v1/galaxy", &[]).await;
+            let galaxy: serde_json::Value =
+                serde_json::from_slice(&body).expect("galaxy json");
+            for row in galaxy["systems"].as_array().expect("systems") {
+                assert!(
+                    row.get("online").is_some_and(|v| v.is_null()),
+                    "idle systems stay online == null: {row}"
+                );
+            }
+        }
+        poll_galaxy(addr, 0).await;
+        poll_galaxy(addr, 1).await;
+        poll_galaxy(addr, 3).await;
+
+        // 2. Hold a Tier-0 WebSocket (watch_system: null) open for 3 s.
+        let ws_url = format!("ws://{addr}/ws/v1/events");
+        let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .expect("ws connect");
+        // Consume the welcome frame.
+        let _ = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+        ws.send(WsMessage::Text(
+            serde_json::json!({"type": "watch_system", "system_id": null}).to_string().into(),
+        ))
+        .await
+        .expect("send null watch");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        // 3. Zero probes dispatched across the ENTIRE idle window, and no
+        //    row was ever stamped.
+        assert!(
+            probe_rx.try_recv().is_err(),
+            "zero ClockProbeCmd may be dispatched while idle (no background sweeps)"
+        );
+        {
+            let conn = db.lock().expect("db lock");
+            let probed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM discovered_systems
+                     WHERE last_probed_at IS NOT NULL OR last_seen_online_at IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count probed");
+            assert_eq!(probed, 0, "no idle system may be stamped probed/online");
+        }
+    }
+
+    /// TC-032-005: the on-demand `/api/v1/systems/:id/clock` 3-state
+    /// transition machine — `null -> true`, `true -> false`, `false ->
+    /// true`, and `null -> false` — with 5 s single-flight coalescing (3
+    /// concurrent callers share ONE probe) and exactly one transition event
+    /// per state change.
+    ///
+    /// The answerer task mirrors the daemon event loop's settled-probe
+    /// contract (`execute_clock_probe` / `handle_system_probe_event`):
+    /// reply AND stamp the 3-state liveness.  Each step uses a FRESH
+    /// uncached `WebState` sharing the same DB + bus — the sanctioned
+    /// alternative to sleeping past the 5 s coalescing window (the
+    /// never-504 timeout backstop itself is covered by
+    /// `tc_016_026_027_readonly_rest_contract`'s 5 s unanswered-channel leg).
+    #[tokio::test]
+    async fn tc_032_005_clock_probe_three_state_transitions_and_coalescing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let db = Arc::new(std::sync::Mutex::new(
+            crate::storage::init_db(":memory:").expect("v8 db"),
+        ));
+        let bus = galaxy::galaxy_event_bus();
+        let mut events = bus.subscribe();
+
+        let system_r = seed_system(&db, &NodeIdentity::generate().expect("r"));
+        let system_r2 = seed_system(&db, &NodeIdentity::generate().expect("r2"));
+
+        // Drain-and-count helper over the shared event bus.
+        let count_of = |rx: &mut tokio::sync::broadcast::Receiver<GalaxyUiEvent>, want_online: bool| {
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    GalaxyUiEvent::SystemOnline { .. } if want_online => n += 1,
+                    GalaxyUiEvent::SystemOffline { .. } if !want_online => n += 1,
+                    _ => {}
+                }
+            }
+            n
+        };
+        // Nested async fns (not closures returning async blocks): see the
+        // E0373 note in tc_032_004.
+        async fn galaxy_online(addr: SocketAddr, id: &str) -> serde_json::Value {
+            let (_, _, body) = http_request(addr, "GET", "/api/v1/galaxy", &[]).await;
+            let galaxy: serde_json::Value =
+                serde_json::from_slice(&body).expect("galaxy json");
+            galaxy["systems"]
+                .as_array()
+                .expect("systems")
+                .iter()
+                .find(|row| {
+                    row.get("system_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s == id)
+                })
+                .expect("row present")
+                .get("online")
+                .cloned()
+                .expect("online key present")
+        }
+
+        // One fresh, uncached probe step: serve a new WebState over the
+        // shared DB + bus with an answerer that counts probes and stamps
+        // liveness exactly like the daemon loop does.
+        async fn clock_step(
+            db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+            bus: &GalaxyEventBus,
+            answer_online: bool,
+            probe_count: Arc<AtomicUsize>,
+        ) -> SocketAddr {
+            let (state, mut probe_rx) = build_state(
+                Arc::clone(db),
+                bus.clone(),
+                vec![],
+                "local-test-peer".to_string(),
+            );
+            let addr = serve_state(state).await;
+            let db = Arc::clone(db);
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = probe_rx.recv().await {
+                    probe_count.fetch_add(1, Ordering::SeqCst);
+                    // Keep the single-flight window open long enough
+                    // for concurrent callers to queue up.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let now_ms = now_unix_ms();
+                    if let Ok(conn) = db.lock() {
+                        let _ = crate::daemon::galaxy::apply_liveness_transition(
+                            &conn,
+                            &bus,
+                            &cmd.system_id,
+                            answer_online,
+                            now_ms,
+                        );
+                    }
+                    let _ = cmd.reply.send(ClockProbeAnswer {
+                        online: answer_online,
+                        host_unix_ms: if answer_online { Some(now_ms) } else { None },
+                        rtt_ms: if answer_online { Some(18) } else { None },
+                        clock_offset_ms: -42,
+                        checked_at_ms: now_ms,
+                    });
+                }
+            });
+            addr
+        }
+
+        // ---- Step 1: null -> true, three CONCURRENT callers, one probe.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let addr = clock_step(&db, &bus, true, Arc::clone(&probes)).await;
+        let clock = format!("/api/v1/systems/{system_r}/clock");
+        let (a, b, c) = tokio::join!(
+            http_request(addr, "GET", &clock, &[]),
+            http_request(addr, "GET", &clock, &[]),
+            http_request(addr, "GET", &clock, &[])
+        );
+        for (label, (status, _, body)) in [("a", a), ("b", b), ("c", c)] {
+            assert_eq!(status, 200, "concurrent caller {label} must get 200 OK");
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).expect("clock json");
+            assert_eq!(json["online"], true, "caller {label} sees online: true");
+        }
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "3 concurrent callers within the coalescing window share exactly ONE probe"
+        );
+        assert_eq!(
+            galaxy_online(addr, &system_r).await,
+            serde_json::Value::Bool(true),
+            "galaxy transitions null -> true"
+        );
+        assert_eq!(
+            count_of(&mut events, true),
+            1,
+            "exactly ONE SystemOnline event on the null -> true flip"
+        );
+        assert_eq!(count_of(&mut events, false), 0);
+
+        // ---- Step 2: true -> false (fresh uncached fixture).
+        let probes = Arc::new(AtomicUsize::new(0));
+        let addr = clock_step(&db, &bus, false, Arc::clone(&probes)).await;
+        let (status, _, body) = http_request(addr, "GET", &clock, &[]).await;
+        assert_eq!(status, 200, "NEVER a 504 — an offline answer is 200 OK");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("clock json");
+        assert_eq!(json["online"], false);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            galaxy_online(addr, &system_r).await,
+            serde_json::Value::Bool(false),
+            "galaxy transitions true -> false"
+        );
+        {
+            let conn = db.lock().expect("db lock");
+            let (seen, probed): (Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT last_seen_online_at, last_probed_at FROM discovered_systems
+                     WHERE system_id = ?1",
+                    [&system_r],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("liveness");
+            assert!(seen.is_none(), "last_seen_online_at clears on offline");
+            assert!(probed.is_some(), "last_probed_at advances on offline");
+        }
+        assert_eq!(count_of(&mut events, false), 1, "exactly ONE SystemOffline");
+
+        // ---- Step 3: false -> true (recovery).
+        let probes = Arc::new(AtomicUsize::new(0));
+        let addr = clock_step(&db, &bus, true, Arc::clone(&probes)).await;
+        let (status, _, body) = http_request(addr, "GET", &clock, &[]).await;
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("clock json");
+        assert_eq!(json["online"], true);
+        assert_eq!(
+            galaxy_online(addr, &system_r).await,
+            serde_json::Value::Bool(true),
+            "galaxy transitions false -> true"
+        );
+        assert_eq!(count_of(&mut events, true), 1, "exactly ONE SystemOnline");
+
+        // ---- Step 4: null -> false on the fresh, never-probed system_r2.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let addr = clock_step(&db, &bus, false, Arc::clone(&probes)).await;
+        let clock2 = format!("/api/v1/systems/{system_r2}/clock");
+        let (status, _, body) = http_request(addr, "GET", &clock2, &[]).await;
+        assert_eq!(status, 200, "NEVER a 504 — even a first-probe offline is 200");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("clock json");
+        assert_eq!(json["online"], false);
+        assert_eq!(
+            galaxy_online(addr, &system_r2).await,
+            serde_json::Value::Bool(false),
+            "galaxy transitions null -> false"
+        );
+        let detail = format!("/api/v1/systems/{system_r2}");
+        let (_, _, body) = http_request(addr, "GET", &detail, &[]).await;
+        let detail: serde_json::Value = serde_json::from_slice(&body).expect("detail");
+        assert_eq!(detail["liveness"]["probed"], true, "probed flips true");
+        assert_eq!(count_of(&mut events, false), 1, "exactly ONE SystemOffline");
+        assert_eq!(count_of(&mut events, true), 0);
     }
 }

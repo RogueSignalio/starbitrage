@@ -224,12 +224,14 @@ fn tc_111_090_explicit_0_8_0_release_bump() {
     // self-entry must agree.
     // RE-BASELINE (#16, SE Run #1692 Chunk 5): 0.9.2 -> 0.10.0 — the
     // Star System Visualizer release (#16): manifest + lock agreement.
+    // RE-BASELINE (#29, SE Run #1715 Chunk 4): 0.10.0 -> 0.10.1 — the
+    // landing page / mobile observatory / sync-trust patch release.
     let content = read_file("Cargo.toml");
     let manifest: toml::Value = content.parse().expect("Cargo.toml must be valid TOML");
     assert_eq!(
         manifest["package"]["version"].as_str(),
-        Some("0.10.0"),
-        "root Cargo.toml package.version must be 0.10.0"
+        Some("0.10.1"),
+        "root Cargo.toml package.version must be 0.10.1"
     );
     // Derivation (#112 A1): the root package is `starbitrage`.
     assert_eq!(
@@ -242,8 +244,8 @@ fn tc_111_090_explicit_0_8_0_release_bump() {
     let sb_manifest: toml::Value = sb.parse().expect("sb/Cargo.toml must be valid TOML");
     assert_eq!(
         sb_manifest["package"]["version"].as_str(),
-        Some("0.10.0"),
-        "sb/Cargo.toml package.version must be 0.10.0"
+        Some("0.10.1"),
+        "sb/Cargo.toml package.version must be 0.10.1"
     );
     assert_eq!(
         sb_manifest["package"]["name"].as_str(),
@@ -253,14 +255,15 @@ fn tc_111_090_explicit_0_8_0_release_bump() {
 
     let lock = read_file("Cargo.lock");
     // Derivation (#112 rename, #120 bump): lock self-entries follow the
-    // renamed packages at the current workspace version (0.10.0, #16 Chunk 5).
+    // renamed packages at the current workspace version (0.10.1,
+    // #29 Chunk 4 / SE #1715).
     assert!(
-        lock.contains("name = \"starbitrage\"\nversion = \"0.10.0\""),
-        "Cargo.lock starbitrage self-entry must be 0.10.0"
+        lock.contains("name = \"starbitrage\"\nversion = \"0.10.1\""),
+        "Cargo.lock starbitrage self-entry must be 0.10.1"
     );
     assert!(
-        lock.contains("name = \"sb\"\nversion = \"0.10.0\""),
-        "Cargo.lock sb self-entry must be 0.10.0"
+        lock.contains("name = \"sb\"\nversion = \"0.10.1\""),
+        "Cargo.lock sb self-entry must be 0.10.1"
     );
 }
 
@@ -289,10 +292,10 @@ fn tc_111_091_all_binaries_report_0_8_0() {
             output.status.success(),
             "{name} --version failed: {stdout}"
         );
-        // Derivation (#120, re-baselined at v0.9.2; #16 Chunk 5:
-        // 0.10.0 is the release this run ships — TC-111-090 pins the
-        // manifest literal).
-        let expected = format!("{name} 0.10.0");
+        // Derivation (#120, re-baselined at v0.9.2; #16 Chunk 5;
+        // #29 Chunk 4 / SE #1715: 0.10.1 is the release this run ships —
+        // TC-111-090 pins the manifest literal).
+        let expected = format!("{name} 0.10.1");
         assert!(
             stdout.contains(&expected),
             "{name} --version must report '{expected}', got: {stdout}"
@@ -440,10 +443,11 @@ fn tc_112_003_workspace_manifests_renamed() {
         "workspace.package.license-file must be 'LICENSE'"
     );
 
-    // Derivation (#112, re-baselined #120 at 0.9.2; #16 Chunk 5 at 0.10.0):
-    // package.name == "starbitrage" and the workspace version is 0.10.0.
+    // Derivation (#112, re-baselined #120 at 0.9.2; #16 Chunk 5;
+    // #29 Chunk 4 / SE #1715 at 0.10.1):
+    // package.name == "starbitrage" and the workspace version is 0.10.1.
     assert_eq!(root["package"]["name"].as_str(), Some("starbitrage"));
-    assert_eq!(root["package"]["version"].as_str(), Some("0.10.0"));
+    assert_eq!(root["package"]["version"].as_str(), Some("0.10.1"));
     // Derivation (A1): license-file is inherited from the workspace, and no
     // bare `license =` key may sit alongside it (TC-112-005 overlap).
     assert_eq!(root["package"]["license-file"].get("workspace"), Some(&toml::Value::Boolean(true)));
@@ -475,9 +479,10 @@ fn tc_112_003_workspace_manifests_renamed() {
     );
 
     // --- sb member manifest ---
-    // Derivation (#120, #16 Chunk 5): the sb member follows the 0.10.0 bump.
+    // Derivation (#120, #16 Chunk 5; #29 Chunk 4 / SE #1715): the sb
+    // member follows the 0.10.1 bump.
     assert_eq!(sb["package"]["name"].as_str(), Some("sb"));
-    assert_eq!(sb["package"]["version"].as_str(), Some("0.10.0"));
+    assert_eq!(sb["package"]["version"].as_str(), Some("0.10.1"));
     assert_eq!(sb["package"]["license-file"].get("workspace"), Some(&toml::Value::Boolean(true)));
     assert!(
         sb["package"].get("license").is_none(),
@@ -593,9 +598,9 @@ fn tc_112_006_cargo_lock_renamed_self_entries() {
     for pkg in packages {
         names.push(pkg.get("name").and_then(|n| n.as_str()).expect("package name"));
     }
-    // Derivation (#112 rename, #120 bump; #16 Chunk 5): starbitrage and sb
-    // are present at 0.10.0.
-    for (name, version) in [("starbitrage", "0.10.0"), ("sb", "0.10.0")] {
+    // Derivation (#112 rename, #120 bump; #16 Chunk 5; #29 Chunk 4 /
+    // SE #1715): starbitrage and sb are present at 0.10.1.
+    for (name, version) in [("starbitrage", "0.10.1"), ("sb", "0.10.1")] {
         let entry = packages
             .iter()
             .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(name))
@@ -694,8 +699,9 @@ fn tc_112_008_binaries_report_renamed_version() {
             "{name} --version failed: {stdout}"
         );
         // Derivation (#112 TC-112-008, re-baselined #120 for 0.9.2;
-        // #16 Chunk 5): --version outputs match "sb 0.10.0" etc.
-        let expected = format!("{name} 0.10.0");
+        // #16 Chunk 5; #29 Chunk 4 / SE #1715): --version outputs match
+        // "sb 0.10.1" etc.
+        let expected = format!("{name} 0.10.1");
         assert!(
             stdout.contains(&expected),
             "{name} --version must report '{expected}', got: {stdout}"
@@ -995,20 +1001,26 @@ fn tc_124_002_all_help_surfaces_no_dev_notes() {
 // =============================================================================
 
 // TC-120-033 (#120 2A, [ANTI-REGR][BVA]): CHANGELOG.md is a clean
-// single-epoch document — exactly one release header ([0.9.2], the
-// Initial Public Release), zero historical pre-0.9.2 sections, and the
-// full shipped surface documented (binaries, wire suite, Galactic Center,
-// keystore + CSPRNG provisioning, licensing).
+// epoch-per-release document — zero historical pre-0.9.2 sections, and
+// the full shipped surface documented per epoch (binaries, wire suite,
+// Galactic Center, keystore + CSPRNG provisioning, licensing).
 #[test]
 fn tc_120_033_changelog_single_epoch_0_9_2() {
     let changelog = read_file("CHANGELOG.md");
     // RE-BASELINE (#16, SE Run #1692 Chunk 5): the changelog opens with the
     // [0.10.0] header (2026-12-26 ship date) directly above the preserved
     // [0.9.2] epoch header (2026-12-23) — a two-epoch public history.
+    // RE-BASELINE (#29, SE Run #1715 Chunk 4): the changelog opens with the
+    // [0.10.1] header (2027-01-02 ship date) above the preserved [0.10.0]
+    // and [0.9.2] epoch headers — an exact three-epoch public history.
     assert!(
-        changelog.starts_with("# CHANGELOG\n\n## [0.10.0] — 2026-12-26\n"),
-        "CHANGELOG.md must open with the [0.10.0] epoch header, got: {:?}",
+        changelog.starts_with("# CHANGELOG\n\n## [0.10.1] — 2027-01-02\n"),
+        "CHANGELOG.md must open with the [0.10.1] epoch header, got: {:?}",
         changelog.lines().take(3).collect::<Vec<_>>()
+    );
+    assert!(
+        changelog.contains("## [0.10.0] — 2026-12-26"),
+        "the [0.10.0] epoch header must be preserved directly below"
     );
     assert!(
         changelog.contains("## [0.9.2] — 2026-12-23"),
@@ -1018,19 +1030,47 @@ fn tc_120_033_changelog_single_epoch_0_9_2() {
         changelog.contains("Initial Public Release"),
         "the [0.9.2] epoch must be the Initial Public Release"
     );
-    // RE-BASELINE (#16 Chunk 5): EXACTLY TWO release headers — [0.10.0]
-    // above [0.9.2], zero pre-0.9.2 history.
+    // RE-BASELINE (#29 Chunk 4 / SE #1715): EXACTLY THREE release headers —
+    // [0.10.1] above [0.10.0] above [0.9.2], zero pre-0.9.2 history.
     let release_headers: Vec<&str> = changelog
         .lines()
         .filter(|l| l.starts_with("## ["))
         .collect();
     assert_eq!(
         release_headers,
-        vec!["## [0.10.0] — 2026-12-26", "## [0.9.2] — 2026-12-23"],
-        "CHANGELOG.md must carry exactly the [0.10.0] + [0.9.2] headers: {release_headers:?}"
+        vec![
+            "## [0.10.1] — 2027-01-02",
+            "## [0.10.0] — 2026-12-26",
+            "## [0.9.2] — 2026-12-23",
+        ],
+        "CHANGELOG.md must carry exactly the [0.10.1] + [0.10.0] + [0.9.2] headers: {release_headers:?}"
     );
-    // The [0.10.0] epoch documents the #16 visualizer surface.
-    let v0100 = changelog.split("## [0.9.2]").next().unwrap_or_default();
+    // The [0.10.1] epoch documents the #29/#30/#31/#32/#33 surface —
+    // scoped strictly to the section above the [0.10.0] header.
+    let v0101 = changelog.split("## [0.10.0]").next().unwrap_or_default();
+    for needle in [
+        "#29",
+        "#30",
+        "#31",
+        "#32",
+        "#33",
+        "/galaxy",
+        "v8",
+    ] {
+        assert!(
+            v0101.contains(needle),
+            "the [0.10.1] epoch must document {needle}"
+        );
+    }
+    // The [0.10.0] epoch documents the #16 visualizer surface — scoped
+    // strictly between the [0.10.0] and [0.9.2] headers.
+    let v0100 = changelog
+        .split("## [0.10.0]")
+        .nth(1)
+        .unwrap_or_default()
+        .split("## [0.9.2]")
+        .next()
+        .unwrap_or_default();
     for needle in [
         "Star System Visualizer",
         "`[web]`",
@@ -1361,15 +1401,18 @@ fn tc_107_003_unreachable_code_allows_are_scoped() {
 }
 
 // =============================================================================
-// #16 (SE Run #1692 Chunk 5) — TC-016-035: v0.10.0 packaging, zero new
-// client deps in sb, zero git dependencies, and the Git-free release-tarball
-// install one-liner in the README.
+// #16 (SE Run #1692 Chunk 5), re-baselined #29 (SE Run #1715 Chunk 4) —
+// TC-016-035: v0.10.1 packaging, zero new client deps in sb, zero git
+// dependencies, and the Git-free release-tarball install one-liner in the
+// README.
 // =============================================================================
 
 /// TC-016-035 (AC9): packaging + docs gate.
 ///
-/// * `cargo package -p starbitrage --list` includes DESIGN.md and the five
-///   `web/*` embedded assets (the visualizer serves from the packaged crate).
+/// * `cargo package -p starbitrage --list` includes DESIGN.md and all SEVEN
+///   `web/*` embedded assets (the landing page + visualizer serve from the
+///   packaged crate; RE-BASELINE #29 Chunk 4 adds `web/galaxy.html` and
+///   `web/landing.js`).
 /// * `sb/Cargo.toml` gains ZERO web deps (no axum / tokio-tungstenite — the
 ///   CLI stays thin).
 /// * `Cargo.lock` carries zero `git+` sources.
@@ -1379,7 +1422,7 @@ fn tc_107_003_unreachable_code_allows_are_scoped() {
 fn tc_016_035_packaging_and_tarball_docs_gate() {
     let root = workspace_dir();
 
-    // ---- 1. cargo package --list includes the visualizer surface ----
+    // ---- 1. cargo package --list includes the landing + visualizer surface ----
     let output = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args(["package", "-p", "starbitrage", "--list", "--allow-dirty"])
         .current_dir(&root)
@@ -1394,6 +1437,8 @@ fn tc_016_035_packaging_and_tarball_docs_gate() {
     for file in [
         "DESIGN.md",
         "web/index.html",
+        "web/galaxy.html",
+        "web/landing.js",
         "web/styles.css",
         "web/math.js",
         "web/app.js",
@@ -1422,10 +1467,12 @@ fn tc_016_035_packaging_and_tarball_docs_gate() {
     );
 
     // ---- 4. README carries the Git-free tarball one-liner ----
+    // RE-BASELINE (#29 Chunk 4 / SE #1715): the one-liner tracks the
+    // v0.10.1 release tarball.
     let readme = read_file("README.md");
     for needle in [
-        "curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.0.tar.gz",
-        "cd starbitrage-0.10.0",
+        "curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.1.tar.gz",
+        "cd starbitrage-0.10.1",
         "./install.sh -y",
         "object-format=sha256",
     ] {
@@ -1437,8 +1484,12 @@ fn tc_016_035_packaging_and_tarball_docs_gate() {
     // INSTALL.md mirrors the one-liner.
     let install_md = read_file("INSTALL.md");
     assert!(
-        install_md.contains("v0.10.0.tar.gz"),
+        install_md.contains("v0.10.1.tar.gz"),
         "INSTALL.md must document the release tarball"
+    );
+    assert!(
+        install_md.contains("starbitrage-0.10.1"),
+        "INSTALL.md must document the unpacked release directory"
     );
     // README documents [web] / --web / --web-listen.
     for needle in ["[web]", "--web", "--web-listen", "listen_addr", "cors_origins"] {
@@ -1448,3 +1499,159 @@ fn tc_016_035_packaging_and_tarball_docs_gate() {
         );
     }
 }
+
+// =============================================================================
+// SE run #1715 Chunk 2 (#31): TC-031-002/003 — repo-wide zero-legacy CLI
+// subcommand hint guard (pure Rust word-boundary scanner + kill-checks).
+// =============================================================================
+
+/// TC-031-002/003 (#31): pure Rust word-boundary scanner — ZERO new crate
+/// dependencies (no `regex`; `Cargo.lock` stays lean and the `tc_112_011`
+/// self-audit stays clean).
+///
+/// Returns the 1-based line numbers in `text` carrying a legacy CLI
+/// subcommand hint: the pre-0.9 two-letter binary token (assembled at
+/// runtime via `concat!("t", "w")` so this file's own source carries no bare
+/// legacy literal), case-insensitively, bounded before by a line start or a
+/// non-alphanumeric/underscore byte, followed by one or more ASCII
+/// whitespace characters and one of the `system` / `node` / `init`
+/// subcommand words, itself followed by a word boundary — scanning BOTH
+/// code and comments.
+fn find_legacy_cli_subcommand_hints(text: &str) -> Vec<usize> {
+    let legacy = concat!("t", "w");
+    let subcommands = ["system", "node", "init"];
+    let mut hits: Vec<usize> = Vec::new();
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.to_ascii_lowercase();
+        let bytes = line.as_bytes();
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(legacy) {
+            let at = from + rel;
+            let after = at + legacy.len();
+            // Word boundary BEFORE the token: line start or a preceding
+            // byte that is neither alphanumeric nor `_` (embedded letter
+            // runs inside identifiers or base64 blobs never match).
+            let bounded_before =
+                at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+            // One or more ASCII whitespace bytes AFTER the token (an
+            // underscore join, e.g. `tw_node_status`, is NOT a hint).
+            let mut kw = after;
+            while kw < bytes.len() && bytes[kw].is_ascii_whitespace() {
+                kw += 1;
+            }
+            if bounded_before && kw > after {
+                for sub in subcommands {
+                    if line[kw..].starts_with(sub) {
+                        let end = kw + sub.len();
+                        let bounded_after = end == bytes.len()
+                            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                        // Record each offending line once, even if it
+                        // carries several legacy hints.
+                        if bounded_after && hits.last().copied() != Some(line_idx + 1) {
+                            hits.push(line_idx + 1);
+                        }
+                    }
+                }
+            }
+            from = at + 1;
+        }
+    }
+    hits
+}
+
+/// Recursively collect `path:line` offender records for every `ext` file
+/// under `dir` carrying a legacy CLI subcommand hint (TC-031-002 walk
+/// helper — mirrors the stack-based recursive walk in `tc_123_006`).
+fn collect_legacy_cli_hint_offenders(dir: &std::path::Path, ext: &str, offenders: &mut Vec<String>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", d.display()))
+        {
+            let entry = entry.expect("valid dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some(ext) {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for line in find_legacy_cli_subcommand_hints(&content) {
+                offenders.push(format!("{}:{}", path.display(), line));
+            }
+        }
+    }
+}
+
+/// TC-031-002 (#31, [ANTI-REGR]): repo-wide zero-legacy CLI subcommand hint
+/// guard — every `.rs` file under `src/` and `sb/` plus every `.sh` file
+/// under `tests/scripts/` (code AND comments) carries ZERO occurrences of
+/// the legacy pre-0.9 two-letter binary token followed by a `system` /
+/// `node` / `init` subcommand word, and `sb/src/main.rs` carries zero
+/// legacy `tw-test-*` temp-dir prefixes (replaced with `sb-test-*`).
+#[test]
+fn tc_031_zero_legacy_tw_cli_subcommand_hints() {
+    // ---- TC-031-003 positive kill-probes (the scanner MUST catch them) ----
+    // Every probe is assembled at runtime so this file's own source stays
+    // free of bare legacy literals.
+    let tw = concat!("t", "w");
+    let positives = [
+        format!("Run `{tw} system generate` to create your first candidate."),
+        format!("Poll with: {tw} system status req-1"),
+        format!("Usage: {tw}   init --data-dir /tmp/x"), // multi-space
+        format!("Check {tw} node status"),
+    ];
+    for probe in &positives {
+        let hits = find_legacy_cli_subcommand_hints(probe);
+        assert!(
+            !hits.is_empty(),
+            "K3: the scanner must catch the legacy hint in: {probe:?}"
+        );
+    }
+
+    // ---- TC-031-003 benign negative probes (zero false positives) ----
+    let negatives = [
+        // `tw` embedded inside `between` — the word boundary before must fail.
+        "distance between systems in light-years",
+        // `tw` embedded inside `network` — never a hint.
+        "local network node status",
+        // `tw` embedded inside `software` — never a hint.
+        "software init sequence",
+        // The canonical `sb` CLI spellings — never a hint.
+        "sb system generate && sb node status && sb init --data-dir .",
+        // The word `two` — the token must be exactly 2 letters + whitespace.
+        "two systems orbiting",
+    ];
+    for benign in &negatives {
+        let hits = find_legacy_cli_subcommand_hints(benign);
+        assert!(
+            hits.is_empty(),
+            "K3: the scanner must not false-positive on: {benign:?} (hits: {hits:?})"
+        );
+    }
+
+    // ---- TC-031-002 repo-wide walk ----
+    let root = workspace_dir();
+    let mut offenders: Vec<String> = Vec::new();
+    collect_legacy_cli_hint_offenders(&root.join("src"), "rs", &mut offenders);
+    collect_legacy_cli_hint_offenders(&root.join("sb"), "rs", &mut offenders);
+    collect_legacy_cli_hint_offenders(&root.join("tests").join("scripts"), "sh", &mut offenders);
+    assert!(
+        offenders.is_empty(),
+        "legacy CLI subcommand hints must not appear in src/, sb/, or tests/scripts/ \
+         (TC-031-002): {offenders:?}"
+    );
+
+    // ---- TC-031-002 addendum: zero legacy temp-dir prefixes in sb/src/main.rs ----
+    let sb_main = read_file("sb/src/main.rs");
+    let legacy_temp = concat!("t", "w", "-test-");
+    assert!(
+        !sb_main.contains(legacy_temp),
+        "sb/src/main.rs must carry no legacy `{legacy_temp}*` temp-dir prefixes \
+         (replaced with `sb-test-*`, TC-031-002)"
+    );
+}
+ 

@@ -1,4 +1,4 @@
-//! CLI integration tests for the 0.8.0 `tw node status` / `tw node peers`
+//! CLI integration tests for the 0.8.0 `sb node status` / `sb node peers`
 //! rendering against a mock `sbd` Unix-socket RPC server (issues #111/#102/#110,
 //! SE run #1636, Chunk 4 — TC-111-072..074).
 //!
@@ -9,7 +9,7 @@
 
 use std::process::{Command, Stdio};
 
-/// The `tw` binary built by the test run.
+/// The `sb` binary built by the test run.
 const SB_BIN: &str = env!("CARGO_BIN_EXE_sb");
 
 /// Spawn a mock JSON-RPC server on a temp Unix socket answering `method`
@@ -52,7 +52,7 @@ fn spawn_mock_rpc(result: serde_json::Value) -> (tempfile::TempDir, std::path::P
     (tmp, sock)
 }
 
-/// Run `tw --socket <sock> <subcommand>` and capture stdout (TC-111-072/073).
+/// Run `sb --socket <sock> <subcommand>` and capture stdout (TC-111-072/073).
 fn run_sb(sock: &std::path::Path, sub: &str) -> (String, String) {
     let out = Command::new(SB_BIN)
         .args(["--socket", &sock.to_string_lossy()])
@@ -61,14 +61,14 @@ fn run_sb(sock: &std::path::Path, sub: &str) -> (String, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("spawn tw");
+        .expect("spawn sb");
     (
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
     )
 }
 
-/// TC-111-072: `tw node status` against a 0.8.0 daemon payload renders the
+/// TC-111-072: `sb node status` against a 0.8.0 daemon payload renders the
 /// Peer ID, Version (0.8.0), Protocol (3.0.0), Reachability / NAT Status,
 /// Relay Reservations (2/3 + circuit addrs), Pending Pre-Handshake count,
 /// and Connected Peers — exiting 0.
@@ -115,7 +115,7 @@ async fn tc_111_072_tw_node_status_renders_0_8_0_fields() {
     assert!(stdout.contains("Connected Peers:"), "peer count row rendered: {stdout}");
 }
 
-/// TC-111-073: `tw node peers` against a 0.8.0 payload renders per-peer
+/// TC-111-073: `sb node peers` against a 0.8.0 payload renders per-peer
 /// connection/reachability paths (`direct`, `hole-punched`, `relay-only`)
 /// including a disconnected relay-only peer (TC-111-071 seam) and the favored
 /// flag.

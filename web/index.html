@@ -1,63 +1,156 @@
 <!doctype html>
-<!-- Starbitrage — Star System Visualizer (Deep-Space Observatory design system,
-     DESIGN.md). Zero bundler: ES modules + Canvas 2D only. -->
+<!-- Starbitrage — Deep-Space Observatory Landing Page (DESIGN.md, Ruling 3A).
+     Zero bundler: semantic HTML + shared tokens + ES modules. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Starbitrage — Star System Visualizer</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Starbitrage — Deep-Space Observatory</title>
+    <meta
+      name="description"
+      content="Decentralized peer-to-peer space trading and strategy. Every player runs a sovereign star system — the network between players is interstellar space."
+    />
+    <meta property="og:title" content="Starbitrage — Deep-Space Observatory" />
+    <meta
+      property="og:description"
+      content="Decentralized peer-to-peer space trading and strategy. Every player runs a sovereign star system — the network between players is interstellar space."
+    />
+    <meta property="og:type" content="website" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
-  <body>
-    <canvas id="orrery"></canvas>
+  <body class="landing-body">
+    <canvas id="landing-starfield" aria-hidden="true"></canvas>
 
-    <!-- Breadcrumb -->
-    <nav id="breadcrumb" aria-label="Observation path"></nav>
+    <header class="landing-header">
+      <div class="landing-brand">
+        <span class="brand-mark" aria-hidden="true">✦</span>
+        <span class="brand-text">STARBITRAGE // OBSERVATORY</span>
+      </div>
+      <nav class="landing-nav" aria-label="Primary">
+        <a class="nav-pill" href="/galaxy" data-galaxy-link>GALACTIC MAP</a>
+        <a
+          class="nav-pill"
+          href="https://github.com/RogueSignalio/starbitrage"
+          rel="noopener noreferrer"
+        >GITHUB</a>
+      </nav>
+    </header>
 
-    <!-- HUD: search + spectral filter + time controls -->
-    <div id="hud-top">
-      <input id="star-search" type="search" placeholder="SEARCH STAR SYSTEM" autocomplete="off" />
-      <select id="spectral-filter" aria-label="Spectral class filter">
-        <option value="">ALL CLASSES</option>
-        <option value="O">O</option><option value="B">B</option>
-        <option value="A">A</option><option value="F">F</option>
-        <option value="G">G</option><option value="K">K</option>
-        <option value="M">M</option><option value="WD">WD</option>
-        <option value="NS">NS</option><option value="BH">BH</option>
-        <option value="RG">RG</option><option value="SG">SG</option>
-        <option value="BD">BD</option>
-      </select>
-    </div>
+    <main class="landing-main">
+      <section class="landing-hero" aria-labelledby="hero-title">
+        <div
+          id="galaxy-status-pill"
+          class="status-pill glass-card"
+          role="status"
+          aria-live="polite"
+        >● DEEP-SPACE OBSERVATORY · DECENTRALIZED GALAXY</div>
 
-    <div id="hud-controls">
-      <button id="btn-back" title="Back (Esc)">◀ BACK</button>
-      <button id="btn-live" hidden>LIVE SYNC</button>
-    </div>
+        <h1 id="hero-title" class="hero-title">STARBITRAGE</h1>
 
-    <!-- Astrometric tooltip (hover cards) -->
-    <div id="tooltip" hidden></div>
+        <p class="hero-tagline">
+          Decentralized peer-to-peer space trading &amp; strategy. Every player
+          runs a sovereign star system — the network between players is
+          interstellar space.
+        </p>
 
-    <!-- Leaf survey card -->
-    <aside id="survey" hidden></aside>
+        <div class="hero-ctas">
+          <a
+            id="cta-explore-galaxy"
+            class="cta-btn cta-primary"
+            href="/galaxy"
+            data-galaxy-link
+          >EXPLORE THE GALACTIC MAP</a>
+          <a
+            id="cta-github"
+            class="cta-btn cta-secondary"
+            href="https://github.com/RogueSignalio/starbitrage"
+            rel="noopener noreferrer"
+          >GITHUB REPOSITORY</a>
+        </div>
+      </section>
 
-    <!-- Offline anomaly banner -->
-    <div id="anomaly-banner" hidden>
-      TEMPORAL TELEMETRY OFFLINE — ORBITAL EPHEMERIS EXTRAPOLATED FROM GENOME
-    </div>
+      <section class="landing-pillars" aria-label="Core universe architecture">
+        <article class="glass-card pillar-card">
+          <div class="pillar-index">01 // GENESIS</div>
+          <h2>Multi-Peer Genesis Ceremonies</h2>
+          <p>
+            Multi-party verifiable entropy ceremonies birth cryptographically
+            fair stars, Keplerian planets, Roche-zone rings, moons, and
+            160-element astrometric surveys.
+          </p>
+        </article>
 
-    <!-- Collapsible in-universe event log -->
-    <section id="event-log" class="collapsed">
-      <header id="event-log-header">
-        <span class="dot" id="link-dot"></span>
-        <span id="event-log-title">EVENT LOG</span>
-        <span id="link-label">CONNECTED</span>
-        <button id="event-log-toggle" aria-label="Toggle event log">▾</button>
-      </header>
-      <ol id="event-log-lines"></ol>
-    </section>
+        <article class="glass-card pillar-card">
+          <div class="pillar-index">02 // EPHEMERIS</div>
+          <h2>Living Keplerian Universe</h2>
+          <p>
+            Deterministic orbital mechanics shared bit-for-bit between daemon
+            and observatory; celestial motion continues smoothly from the
+            genome even during telemetry anomalies.
+          </p>
+        </article>
 
-    <script type="module" src="/math.js"></script>
-    <script type="module" src="/app.js"></script>
+        <article class="glass-card pillar-card">
+          <div class="pillar-index">03 // SOVEREIGNTY</div>
+          <h2>Sovereign Player Nodes</h2>
+          <p>
+            Operate a homestar or fallow system from your own hardware with
+            Ed25519 cryptographic identity, automatic NAT traversal, and zero
+            central servers.
+          </p>
+        </article>
+      </section>
+
+      <section class="landing-quickstart glass-card" aria-labelledby="quickstart-title">
+        <div class="quickstart-head">
+          <h2 id="quickstart-title">JOIN THE GALAXY</h2>
+          <span
+            id="copy-feedback"
+            class="copy-feedback"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </div>
+        <p class="quickstart-lead">
+          Bootstrap a node directly from the verified release archive (no
+          special Git version required):
+        </p>
+        <div class="quickstart-box">
+          <pre class="quickstart-pre"><code id="quickstart-cmd">curl -fsSL https://github.com/RogueSignalio/starbitrage/archive/refs/tags/v0.10.1.tar.gz | tar -xz &amp;&amp; cd starbitrage-0.10.1 &amp;&amp; ./install.sh -y</code></pre>
+          <button
+            id="btn-copy-install"
+            type="button"
+            class="copy-btn"
+            aria-label="Copy quick-start install command"
+          >COPY</button>
+        </div>
+        <div class="quickstart-links">
+          <a
+            class="doc-link"
+            href="https://github.com/RogueSignalio/starbitrage/blob/main/INSTALL.md"
+            rel="noopener noreferrer"
+          >INSTALL.md GUIDE</a>
+          <a
+            class="doc-link"
+            href="https://github.com/RogueSignalio/starbitrage/releases"
+            rel="noopener noreferrer"
+          >RELEASE ARCHIVES</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="landing-footer">
+      <span>STARBITRAGE // DEEP-SPACE OBSERVATORY</span>
+      <div class="footer-links">
+        <a href="/galaxy" data-galaxy-link>OBSERVATORY MAP</a>
+        <a
+          href="https://github.com/RogueSignalio/starbitrage"
+          rel="noopener noreferrer"
+        >ROGUESIGNALIO / STARBITRAGE</a>
+      </div>
+    </footer>
+
+    <script type="module" src="/landing.js"></script>
   </body>
 </html>
