@@ -2151,15 +2151,9 @@ mod tests {
         addr
     }
 
-    /// TC-029-003 (Chunk-1 scope): the embedded static route scaffold serves
-    /// from an EMPTY working directory with byte-identical aliases.
-    ///
-    /// NOTE (SE #1715 scope split): the landing-page CONTENT assertions
-    /// (`landing-body`, `/landing.js` reference, no `#orrery` canvas on
-    /// `/`) land with Chunk 3, which rebuilds `web/index.html` as the
-    /// Deep-Space Observatory landing page.  In Chunk 1 both HTML shells
-    /// are the v0.10.0 visualizer markup, so this test pins the route
-    /// scaffold: byte identity of the aliases, MIME types, and presence.
+    /// TC-029-003: the embedded static routes serve from an EMPTY working
+    /// directory with byte-identical aliases and distinct landing vs
+    /// visualizer HTML payloads.
     #[tokio::test]
     async fn tc_029_003_embedded_static_route_scaffold_serves_from_empty_cwd() {
         let empty = tempfile::TempDir::new().expect("empty dir");
@@ -2168,15 +2162,23 @@ mod tests {
         let (mut handle, addr) = spawn_test_server(vec![]).await;
         let _ = &mut handle;
 
-        // `/` and `/index.html` serve the SAME embedded bytes.
+        // `/` and `/index.html` serve the Deep-Space Observatory landing page.
         let (status, _, body_root) = http_request(addr, "GET", "/", &[]).await;
         assert_eq!(status, 200);
         let (status, _, body_index) = http_request(addr, "GET", "/index.html", &[]).await;
         assert_eq!(status, 200);
         assert_eq!(body_root, body_index, "/ and /index.html must be byte-identical");
+        let root_text = String::from_utf8_lossy(&body_root);
+        assert!(
+            root_text.contains("class=\"landing-body\"") && root_text.contains("/landing.js"),
+            "/ and /index.html must serve the landing-page shell"
+        );
+        assert!(
+            !root_text.contains("<canvas id=\"orrery\">"),
+            "/ landing page must not embed the #orrery visualizer canvas"
+        );
 
-        // `/galaxy` and `/galaxy.html` serve the SAME embedded bytes —
-        // currently the v0.10.0 visualizer shell (Chunk 3 splits the two).
+        // `/galaxy` and `/galaxy.html` serve the 4-tier visualizer shell.
         let (status, _, body_galaxy) = http_request(addr, "GET", "/galaxy", &[]).await;
         assert_eq!(status, 200);
         let (status, _, body_galaxy_html) = http_request(addr, "GET", "/galaxy.html", &[]).await;
@@ -2187,8 +2189,10 @@ mod tests {
         );
         let text = String::from_utf8_lossy(&body_galaxy);
         assert!(
-            text.contains("<canvas id=\"orrery\">"),
-            "the Chunk-1 galaxy shell must remain the visualizer markup"
+            text.contains("<canvas id=\"orrery\">")
+                && text.contains("/math.js")
+                && text.contains("/app.js"),
+            "/galaxy and /galaxy.html must serve the 4-tier visualizer shell"
         );
 
         // /landing.js serves a non-empty JavaScript body.

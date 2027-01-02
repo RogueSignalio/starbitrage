@@ -501,3 +501,209 @@ export function formatUniverseEvent(event) {
       return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Shareable deep-link URL hash state machine (SE #1715, #29 / TC-029-008)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a strict unsigned decimal integer query parameter.
+ *
+ * WHY regex + Number.isSafeInteger: Number('1.5'), parseInt('1.5', 10), and
+ * Number('') all silently coerce malformed strings; only exact ASCII digit
+ * runs represent valid zero-based body indices.
+ *
+ * @param {string | null | undefined} raw
+ * @returns {number | null}
+ */
+function parseNonNegativeIndex(raw) {
+  if (typeof raw !== "string" || !/^[0-9]+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * Parse a visualizer URL hash (`#system=<32hex>[&planet=<idx>[&sub=<subIdx>]][&leaf=star|planet]`)
+ * into a validated, sanitized target descriptor.
+ *
+ * Rejects non-32-lowercase-hex system IDs, negative/non-integer indices,
+ * orphan `sub` parameters without `planet`, and unrecognized `leaf` tokens
+ * without throwing (`TC-029-008`).
+ *
+ * @param {string | null | undefined} hashStr
+ * @returns {{ systemId: string | null, planetIdx: number | null, subIdx: number | null, leaf: 'star' | 'planet' | null }}
+ */
+export function parseDeepLinkHash(hashStr) {
+  const empty = { systemId: null, planetIdx: null, subIdx: null, leaf: null };
+  if (typeof hashStr !== "string" || hashStr.length === 0 || hashStr === "#") {
+    return empty;
+  }
+  const raw = hashStr.startsWith("#") ? hashStr.slice(1) : hashStr;
+  if (!raw) return empty;
+  const params = new URLSearchParams(raw);
+  const systemId = params.get("system");
+  // WHY strict lowercase 32-hex check: matches backend is_valid_system_id()
+  // (`^[0-9a-f]{32}$`) so uppercase, truncated, or script-injected IDs never
+  // reach API fetches or DOM state.
+  if (!systemId || !/^[0-9a-f]{32}$/.test(systemId)) {
+    return empty;
+  }
+  const planetIdx = parseNonNegativeIndex(params.get("planet"));
+  const subIdx =
+    planetIdx !== null ? parseNonNegativeIndex(params.get("sub")) : null;
+  const rawLeaf = params.get("leaf");
+  let leaf = null;
+  if (rawLeaf === "star" && planetIdx === null && subIdx === null) {
+    leaf = "star";
+  } else if (rawLeaf === "planet" && planetIdx !== null && subIdx === null) {
+    leaf = "planet";
+  }
+  return { systemId, planetIdx, subIdx, leaf };
+}
+
+/**
+ * Format the current 4-tier navigation state into a canonical shareable URL
+ * hash (`""` at Tier 0 so `history.replaceState` leaves a clean URL).
+ *
+ * Accepts either a raw 32-hex `system_id` string or a system object carrying
+ * `{ system_id }` for ergonomic use from both UI controllers and unit tests.
+ *
+ * @param {number} navTier
+ * @param {string | { system_id?: string } | null | undefined} selectedSystem
+ * @param {number | null | undefined} [selectedPlanetIdx=null]
+ * @param {number | null | undefined} [selectedSubIdx=null]
+ * @param {'star' | 'planet' | 'orbital' | 'sub' | null | undefined} [leafKind=null]
+ * @returns {string}
+ */
+export function formatDeepLinkHash(
+  navTier,
+  selectedSystem,
+  selectedPlanetIdx = null,
+  selectedSubIdx = null,
+  leafKind = null
+) {
+  const sysId =
+    typeof selectedSystem === "string"
+      ? selectedSystem
+      : selectedSystem?.system_id ?? null;
+  if (
+    !sysId ||
+    !/^[0-9a-f]{32}$/.test(sysId) ||
+    !Number.isInteger(navTier) ||
+    navTier <= TIER.GALAXY
+  ) {
+    return "";
+  }
+  const hasPlanet =
+    Number.isInteger(selectedPlanetIdx) && selectedPlanetIdx >= 0;
+  const hasSub =
+    hasPlanet && Number.isInteger(selectedSubIdx) && selectedSubIdx >= 0;
+
+  if (navTier === TIER.STAR_SYSTEM) {
+    return "#system=" + sysId;
+  }
+  if (navTier === TIER.PLANETARY_SYSTEM) {
+    return hasPlanet
+      ? "#system=" + sysId + "&planet=" + selectedPlanetIdx
+      : "#system=" + sysId;
+  }
+  if (navTier === TIER.LEAF) {
+    if (leafKind === "star" || !hasPlanet) {
+      return "#system=" + sysId + "&leaf=star";
+    }
+    if (hasSub) {
+      return (
+        "#system=" + sysId + "&planet=" + selectedPlanetIdx + "&sub=" + selectedSubIdx
+      );
+    }
+    if (leafKind === "planet") {
+      return "#system=" + sysId + "&planet=" + selectedPlanetIdx + "&leaf=planet";
+    }
+    return "#system=" + sysId + "&planet=" + selectedPlanetIdx;
+  }
+  return "";
+}
+
+// ---------------------------------------------------------------------------
+// Unified multi-tier focal-point camera zoom & portable page links (#29)
+// ---------------------------------------------------------------------------
+
+/**
+ * Zoom (and optionally translate during a 2-finger pinch) a unified tier
+ * camera (`px = W/2 + (lx + cx) * (baseScale * zoom)`) around screen focal
+ * point `(fx, fy)` while clamping `zoom` to `[minZoom, maxZoom]`.
+ *
+ * WHY focal-point anchor: anchoring zoom at `(0, 0)` or viewport center pulls
+ * the star/planet beneath the cursor or pinch midpoint away from the user's
+ * fingers. Solving `lx = (fx - W/2)/s0 - cx0` and `cx1 = (targetFx - W/2)/s1 - lx`
+ * keeps the pinched/hovered world coordinate locked to `(targetFx, targetFy)`.
+ *
+ * @param {{ cx: number, cy: number, scale?: number, zoom?: number, tilt?: number }} camera
+ * @param {number} factor
+ * @param {number} fx
+ * @param {number} fy
+ * @param {number} viewportW
+ * @param {number} viewportH
+ * @param {number} baseScale
+ * @param {number} minZoom
+ * @param {number} maxZoom
+ * @param {number} [targetFx=fx]
+ * @param {number} [targetFy=fy]
+ * @returns {{ cx: number, cy: number, scale: number, zoom: number, tilt: number }}
+ */
+export function zoomAroundPoint(
+  camera,
+  factor,
+  fx,
+  fy,
+  viewportW,
+  viewportH,
+  baseScale,
+  minZoom,
+  maxZoom,
+  targetFx = fx,
+  targetFy = fy
+) {
+  const safeBase = Number.isFinite(baseScale) && baseScale > 0 ? baseScale : 1.0;
+  const z0 = Number.isFinite(camera?.zoom) && camera.zoom > 0 ? camera.zoom : 1.0;
+  const s0 = safeBase * z0;
+  const safeFactor = Number.isFinite(factor) && factor > 0 ? factor : 1.0;
+  const z1 = Math.min(maxZoom, Math.max(minZoom, z0 * safeFactor));
+  const s1 = safeBase * z1;
+  const cx0 = Number.isFinite(camera?.cx) ? camera.cx : 0;
+  const cy0 = Number.isFinite(camera?.cy) ? camera.cy : 0;
+  const wx = (fx - viewportW / 2) / s0 - cx0;
+  const wy = (fy - viewportH / 2) / s0 - cy0;
+  const cx1 = (targetFx - viewportW / 2) / s1 - wx;
+  const cy1 = (targetFy - viewportH / 2) / s1 - wy;
+  return {
+    ...camera,
+    cx: cx1,
+    cy: cy1,
+    zoom: z1,
+    scale: s1,
+    tilt: Number.isFinite(camera?.tilt) ? camera.tilt : 0.45,
+  };
+}
+
+/**
+ * Build a portable navigation href between the landing page (`/` or `index.html`)
+ * and the visualizer (`/galaxy` or `galaxy.html`), preserving `?backend=<origin>`
+ * query strings across both `sbd --web` and standalone static file servers.
+ *
+ * @param {'home' | 'galaxy'} target
+ * @param {string | null | undefined} currentPathname
+ * @param {string | null | undefined} currentSearch
+ * @returns {string}
+ */
+export function buildPageHref(target, currentPathname, currentSearch) {
+  const path = typeof currentPathname === "string" ? currentPathname : "/";
+  const search = typeof currentSearch === "string" ? currentSearch : "";
+  if (path.endsWith(".html")) {
+    const file = target === "galaxy" ? "galaxy.html" : "index.html";
+    const dir = path.replace(/[^/]*\.html$/, "");
+    return (dir || "/") + file + search;
+  }
+  const route = target === "galaxy" ? "/galaxy" : "/";
+  return route + search;
+}
